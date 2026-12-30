@@ -1,0 +1,5060 @@
+################################################################################
+# 13 FORECAST EVALUATION
+################################################################################
+
+# Thesis:
+# Dynamic Tail Dependence and Hedging of Electricity Area-Price
+# Risk in European Day-Ahead Markets.
+#
+# Purpose:
+# Compare one-day-ahead spread forecasts from Scripts 11 and 12 on
+# the same delivery dates and hours. Assess point forecasts, predictive
+# distributions, conditional variances and prediction intervals.
+# Prepare daily loss differences for the statistical tests in Script 16.
+#
+# Estimation sample:
+# 01 January 2024 - 31 December 2025.
+#
+# Evaluation sample:
+# 01 January 2026 - 06 November 2026.
+#
+# Spread definition:
+# Subtract the Germany-Luxembourg (DE) price from the local price in
+# DK1, DK2, BE, NL or FR for the same delivery hour. The five pairs and
+# 24 delivery hours give 120 hourly spread series.
+#
+# Benchmarks:
+# Compare direct, bivariate and six-market forecasts under fixed and
+# weekly estimation. The historical empirical distribution and the
+# mixed convergence model complete the set of eight benchmarks.
+# The reference uses fixed BIC margins and the FinalBIC copula selection.
+#
+# Evaluation:
+# Exclude the two daylight-saving adjustments per pair. This leaves
+# 37,190 observations per benchmark over 310 delivery dates. Retain
+# forecasts that use earlier coefficients after an unsuccessful refit.
+# Compare the fixed 731-day estimates with weekly estimates based on a
+# rolling 365-day window. Both the window and the refit frequency change.
+#
+# Dependence comparisons:
+# With the same marginal forecasts, compare independence, static copulas
+# and GAS copulas. Compare the selected GAS models with static models
+# of the same family and rotation where Script 12 identifies a match.
+# Script 16 reads 85 daily comparison series and two additional weekly
+# GAS comparisons from the same file.
+#
+# Reproducibility:
+# Run the file after Scripts 09-12, including Section 40 of Script 12.
+# The script requires data.table and ggplot2. It uses saved forecasts
+# throughout. A repeat run checks both output files and the source
+# checksums before returning the saved summary.
+#
+# Inputs:
+# 02_ProcessedData/electricity_data.rds
+# 02_ProcessedData/spreads_clean.rds
+# Weekly365 checkpoints for Scripts 09-12 in 06_Checkpoints/
+# 04_Results/12_PredictiveSimulation_Weekly365/Supplementary/
+# Corresponding completion records in 07_Logs/
+#
+# Outputs:
+# 04_Results/13_ForecastEvaluation_Weekly365/Tables/
+# 04_Results/13_ForecastEvaluation_Weekly365/Figures/
+# 04_Results/13_ForecastEvaluation_Weekly365/13_Weekly365_Review.txt
+# 06_Checkpoints/13_ForecastEvaluation_Weekly365/
+#   ForecastEvaluationCheckpoint.rds
+#   ForecastInferenceInputs.rds
+# 07_Logs/13_ForecastEvaluation_Weekly365_Completed.csv
+################################################################################
+
+
+################################################################################
+# 1. SETUP
+################################################################################
+
+################################################################################
+# 1.1 Working Directory
+################################################################################
+
+# Start in the project folder or set THESIS_PROJECT_ROOT to its absolute path.
+# The original console messages refer to this setup as Section 13.1.
+run_forecast_evaluation_weekly <- function(
+    PROJECT_DIR = Sys.getenv("THESIS_PROJECT_ROOT", unset = getwd())
+) {
+  if (!dir.exists(PROJECT_DIR) && dir.exists("06_Checkpoints")) {
+    PROJECT_DIR <- getwd()
+  }
+
+  if (!dir.exists(file.path(PROJECT_DIR, "06_Checkpoints"))) {
+    stop("Check PROJECT_DIR in Section 13.1. Cannot find 06_Checkpoints.")
+  }
+
+  previous_directory <- setwd(PROJECT_DIR)
+  on.exit(setwd(previous_directory), add = TRUE)
+
+  script_started <- Sys.time()
+
+  cat("\nSCRIPT 13 | FORECAST EVALUATION | WEEKLY365\n")
+  cat("Project folder: ", getwd(), "\n", sep = "")
+
+################################################################################
+# 1.2 Packages and Threads
+################################################################################
+
+  packages <- c("data.table", "ggplot2")
+  missing_packages <- packages[
+    !vapply(packages, requireNamespace, logical(1), quietly = TRUE)
+  ]
+
+  if (length(missing_packages)) {
+    stop("Required R packages missing: ", paste(missing_packages, collapse = ", "))
+  }
+
+  library(data.table)
+  library(ggplot2)
+
+  previous_threads <- data.table::getDTthreads()
+  data.table::setDTthreads(2L)
+  on.exit(data.table::setDTthreads(previous_threads), add = TRUE)
+
+################################################################################
+# 1.3 Evaluation Settings
+################################################################################
+
+  settings <- list(
+    Version = "13_ForecastEvaluation_Weekly365_V1",
+    Script = "13_ForecastEvaluation_Weekly365",
+    WindowDays = 365L,
+    RefitDays = 7L,
+    RefitFrequency = "Weekly",
+    EstimationWindow = "Rolling",
+    ForecastHorizon = 1L,
+    Tolerance = 1e-8,
+    ImprovementTolerance = 1e-10,
+    PITEpsilon = 1e-12,
+    ZeroTolerance = 1e-8,
+    PrimaryFramework = "BIC",
+    PrimaryScheme = "Fixed",
+    PrimaryRoute = "FinalBIC",
+    MainBenchmark = "HistoricalEmpirical",
+    SecondaryBenchmark = "DirectBICFixed",
+    DivergenceQuantiles = c(0.90, 0.95),
+    AbsoluteDivergenceThresholds = c(10, 25, 50, 100),
+    PITLags = c(7L, 14L),
+    RecoveryPairID = "BE_DE_PH17",
+    ExpectedBenchmarkObservations = 37200L,
+    ExpectedEligibleObservations = 37190L,
+    AdditionalEstimations = 0L,
+    AdditionalSimulations = 0L
+  )
+
+################################################################################
+# 1.4 Bidding Zones and Sample Dates
+################################################################################
+
+  zones <- c("DK1", "DK2", "DE", "BE", "NL", "FR")
+  reference_zone <- "DE"
+  local_zones <- setdiff(zones, reference_zone)
+
+  estimation_dates <- seq.Date(
+    as.Date("2024-01-01"),
+    as.Date("2025-12-31"),
+    by = "day"
+  )
+
+  forecast_dates <- seq.Date(
+    as.Date("2026-01-01"),
+    as.Date("2026-11-06"),
+    by = "day"
+  )
+  n_test <- length(forecast_dates)
+
+  stopifnot(length(estimation_dates) == 731L, n_test == 310L)
+
+################################################################################
+# 1.5 Output Folders and Files
+################################################################################
+
+  out <- "04_Results/13_ForecastEvaluation_Weekly365"
+  tab <- file.path(out, "Tables")
+  fig <- file.path(out, "Figures")
+  cpdir <- "06_Checkpoints/13_ForecastEvaluation_Weekly365"
+
+  checkpoint_path <- file.path(cpdir, "ForecastEvaluationCheckpoint.rds")
+  completion <- "07_Logs/13_ForecastEvaluation_Weekly365_Completed.csv"
+
+  for (d in c(out, tab, fig, cpdir, dirname(completion))) {
+    dir.create(d, recursive = TRUE, showWarnings = FALSE)
+    stopifnot(dir.exists(d))
+  }
+
+
+################################################################################
+# 2. HELPER FUNCTIONS
+################################################################################
+
+################################################################################
+# 2.1 Checksums, Console Output and File Storage
+################################################################################
+
+  md5 <- function(path) {
+    stopifnot(all(file.exists(path)))
+    result <- unname(tools::md5sum(path))
+    stopifnot(!anyNA(result))
+    result
+  }
+
+  announce <- function(x) {
+    cat("\n", x, "\n", sep = "")
+    flush.console()
+  }
+
+  write_table <- function(x, nm) {
+    data.table::fwrite(x, file.path(tab, paste0(nm, ".csv")))
+  }
+
+  save_new <- function(x, path) {
+    stopifnot(!file.exists(path))
+    tmp <- tempfile(tmpdir = dirname(path), fileext = ".tmp")
+    on.exit(unlink(tmp), add = TRUE)
+    saveRDS(x, tmp)
+    stopifnot(file.rename(tmp, path))
+    invisible(path)
+  }
+
+################################################################################
+# 2.2 Ratios and Summary Statistics
+################################################################################
+
+  safe_ratio <- function(a, b) {
+    ifelse(is.finite(b) & abs(b) > 1e-12, a / b, NA_real_)
+  }
+
+  safe_mean <- function(x) {
+    x <- x[is.finite(x)]
+    if (!length(x)) {
+      return(NA_real_)
+    }
+    mean(x)
+  }
+
+  safe_median <- function(x) {
+    x <- x[is.finite(x)]
+    if (!length(x)) {
+      return(NA_real_)
+    }
+    median(x)
+  }
+
+  safe_max <- function(x) {
+    x <- x[is.finite(x)]
+    if (!length(x)) {
+      return(NA_real_)
+    }
+    max(x)
+  }
+
+  safe_min <- function(x) {
+    x <- x[is.finite(x)]
+    if (!length(x)) {
+      return(NA_real_)
+    }
+    min(x)
+  }
+
+  count_improvements <- function(x) {
+    sum(x > settings$ImprovementTolerance, na.rm = TRUE)
+  }
+
+################################################################################
+# 2.3 Quantile Loss and Interval Score
+################################################################################
+
+  quantile_loss <- function(y, q, alpha) {
+    (alpha - as.numeric(y < q)) * (y - q)
+  }
+
+  interval_score <- function(y, lower, upper, alpha) {
+    stopifnot(all(upper >= lower))
+    (upper - lower) +
+      (2 / alpha) * pmax(lower - y, 0) +
+      (2 / alpha) * pmax(y - upper, 0)
+  }
+
+################################################################################
+# 2.4 Delivery Hour Codes
+################################################################################
+
+  normalize_ph <- function(x) {
+    as.integer(sub("^PH", "", as.character(x)))
+  }
+
+
+################################################################################
+# 3. INPUT FILES AND CHECKPOINTS
+################################################################################
+
+################################################################################
+# 3.1 Source Files and Completion Records
+################################################################################
+
+  # Section 12.40 in the original messages refers to Section 40 of Script 12.
+  source_paths <- c(
+    Data = "02_ProcessedData/electricity_data.rds",
+    Spreads = "02_ProcessedData/spreads_clean.rds",
+    MarginalForecasting =
+      "06_Checkpoints/09_MarginalForecasting_Weekly365/MarginalForecastingCheckpoint.rds",
+    DependenceForecasting =
+      "06_Checkpoints/10_DependenceForecasting_Weekly365/DependenceForecastingCheckpoint.rds",
+    DirectSpreadForecasting =
+      "06_Checkpoints/11_DirectSpreadForecasting_Weekly365/DirectSpreadForecastingCheckpoint.rds",
+    PredictiveSimulation =
+      "06_Checkpoints/12_PredictiveSimulation_Weekly365/PredictiveSimulationCheckpoint.rds",
+    SupplementarySimulation =
+      paste0(
+        "04_Results/12_PredictiveSimulation_Weekly365/Supplementary/",
+        "SupplementaryPredictiveSimulationResults.rds"
+      ),
+    SupplementaryDailyLosses =
+      paste0(
+        "04_Results/12_PredictiveSimulation_Weekly365/Supplementary/",
+        "MatchedDailyDependenceLossDifferences.rds"
+      )
+  )
+
+  source_logs <- c(
+    MarginalForecasting = "07_Logs/09_MarginalForecasting_Weekly365_Completed.csv",
+    DependenceForecasting =
+      "07_Logs/10_DependenceForecasting_Weekly365_Completed.csv",
+    DirectSpreadForecasting =
+      "07_Logs/11_DirectSpreadForecasting_Weekly365_Completed.csv",
+    PredictiveSimulation = "07_Logs/12_PredictiveSimulation_Weekly365_Completed.csv",
+    SupplementarySimulation =
+      "07_Logs/12_PredictiveSimulation_Weekly365_Supplementary_Completed.csv"
+  )
+
+  required_files <- c(source_paths, source_logs)
+  missing_files <- required_files[!file.exists(required_files)]
+
+  if (length(missing_files)) {
+    stop(
+      "Missing weekly inputs. Verify PROJECT_DIR and completion of Section 12.40.\n",
+      paste(missing_files, collapse = "\n")
+    )
+  }
+
+  announce("Checking the weekly source files and completion records.")
+
+  source_hashes <- setNames(md5(source_paths), names(source_paths))
+  source_log_hashes <- setNames(md5(source_logs), names(source_logs))
+
+################################################################################
+# 3.2 Verification of a Previous Run
+################################################################################
+
+  inference_path <- file.path(cpdir, "ForecastInferenceInputs.rds")
+  review_path <- file.path(out, "13_Weekly365_Review.txt")
+
+  pending_log <- paste0(completion, ".pending")
+
+  verified_run <- function(log_path) {
+    if (!all(file.exists(c(log_path, checkpoint_path, inference_path)))) {
+      return(FALSE)
+    }
+    record <- read.csv(log_path, colClasses = "character")
+    nrow(record) == 1L && identical(record$Script, settings$Script) &&
+      identical(record$Completed, "TRUE") &&
+      identical(record$CheckpointMD5, md5(checkpoint_path)) &&
+      identical(record$InferenceInputsMD5, md5(inference_path))
+  }
+
+  # Recover a pending completion record only if both saved checksums agree.
+  if (file.exists(checkpoint_path) && !file.exists(completion)) {
+    if (!verified_run(pending_log)) {
+      stop("Unpaired Script 13 checkpoint. Existing files preserved in ", cpdir)
+    }
+    stopifnot(file.rename(pending_log, completion))
+  }
+
+  if (file.exists(completion)) {
+    if (!verified_run(completion)) {
+      stop("Script 13 log and output checksums disagree. Existing files preserved.")
+    }
+    previous <- readRDS(checkpoint_path)
+    if (!identical(previous$SourceMD5, source_hashes) ||
+        !identical(previous$SourceLogMD5, source_log_hashes)) {
+      stop("Sources changed since Script 13 completed. Prior results preserved.")
+    }
+    if (!file.exists(review_path) && length(previous$ReviewLines)) {
+      writeLines(previous$ReviewLines, review_path)
+    }
+    cat("\nScript 13 already completed. Both saved files verified.\n")
+    cat("Review file: ", review_path, "\n", sep = "")
+    return(invisible(previous$Summary))
+  }
+
+################################################################################
+# 3.3 Source Checksums
+################################################################################
+
+  source_validation <- list()
+
+  for (nm in names(source_logs)) {
+    record <- read.csv(source_logs[[nm]], colClasses = "character")
+    stopifnot(nrow(record) == 1L, identical(toupper(record$Completed), "TRUE"))
+    checksum_fields <- if (nm == "SupplementarySimulation") {
+      intersect("SupplementaryResultsMD5", names(record))
+    } else {
+      intersect(
+        c("CheckpointMD5", "CheckpointHash", "FinalCheckpointMD5"),
+        names(record)
+      )
+    }
+    if (!length(checksum_fields)) stop("Missing saved checksum for ", nm)
+    if (nm == "SupplementarySimulation") {
+      stopifnot(identical(
+        record$PredictiveSimulationCheckpointMD5,
+        source_hashes[["PredictiveSimulation"]]
+      ))
+    }
+    for (field in checksum_fields) {
+      stopifnot(
+        identical(
+          tolower(as.character(record[[field]])),
+          tolower(source_hashes[[nm]])
+        )
+      )
+    }
+    source_validation[[nm]] <- data.table(
+      Source = nm,
+      MD5 = source_hashes[[nm]],
+      CompletionVerified = TRUE,
+      HistoricalChecksumVerified = length(checksum_fields) > 0L
+    )
+  }
+
+  source_validation <- rbindlist(source_validation)
+  stopifnot(
+    source_validation[Source == "PredictiveSimulation", HistoricalChecksumVerified],
+    source_validation[Source == "SupplementarySimulation", HistoricalChecksumVerified]
+  )
+
+  announce("Source completion records validated.")
+
+################################################################################
+# 3.4 Predictive Simulation Checkpoint
+################################################################################
+
+  simulation <- readRDS(source_paths[["PredictiveSimulation"]])
+
+  stopifnot(
+    isTRUE(simulation$PredictiveSimulationCompleted),
+    isTRUE(simulation$NumericalValidationCompleted),
+    isTRUE(simulation$ReproducibilityValidationCompleted),
+    isTRUE(simulation$MatchedBenchmarkValidationCompleted),
+    isTRUE(simulation$RiskForecastInputsCompleted),
+    isTRUE(simulation$HedgeInputsCompleted),
+    nrow(simulation$Forecasts) == 1249920L,
+    nrow(simulation$ModelGrid) == 2880L,
+    nrow(simulation$RouteMap) == 4800L,
+    nrow(simulation$ExtendedBenchmarks) == 297600L,
+    all(simulation$SimulationResults$Valid),
+    identical(
+      simulation$MarginalForecastingCheckpointMD5,
+      source_hashes[["MarginalForecasting"]]
+    ),
+    identical(
+      simulation$DependenceForecastingCheckpointMD5,
+      source_hashes[["DependenceForecasting"]]
+    ),
+    identical(
+      simulation$DirectSpreadForecastingCheckpointMD5,
+      source_hashes[["DirectSpreadForecasting"]]
+    ),
+    identical(as.Date(simulation$ForecastDates), forecast_dates)
+  )
+
+  for (nm in c("Data", "Spreads")) {
+    stopifnot(identical(simulation$SourceMD5[[nm]], source_hashes[[nm]]))
+  }
+
+  announce("Script 12 predictive simulation checkpoint validated.")
+
+################################################################################
+# 3.5 Weekly Refit Schedule
+################################################################################
+
+  # Count seven-day blocks from 1 January. The last block covers two dates.
+  block_id <- 1L + (seq_len(n_test) - 1L) %/% settings$RefitDays
+  week_starts <- forecast_dates[!duplicated(block_id)]
+
+  weekly_schedule <- data.frame(
+    Block = seq_along(week_starts),
+    Week = as.character(week_starts),
+    ForecastStart = week_starts,
+    ForecastEnd = forecast_dates[!duplicated(block_id, fromLast = TRUE)],
+    ForecastObservations = tabulate(block_id),
+    EstimationStart = week_starts - settings$WindowDays,
+    EstimationEnd = week_starts - 1L,
+    EstimationObservations = settings$WindowDays
+  )
+
+  validate_weekly_input <- function(simulation) {
+    cfg <- simulation$Settings
+    audit <- as.data.frame(simulation$WeeklyInputAudit)
+    stopifnot(
+      identical(cfg$RefitFrequency, settings$RefitFrequency),
+      identical(cfg$EstimationWindow, settings$EstimationWindow),
+      isTRUE(cfg$WindowDays == settings$WindowDays),
+      isTRUE(cfg$RefitDays == settings$RefitDays),
+      isTRUE(cfg$ForecastHorizon == settings$ForecastHorizon),
+      isTRUE(cfg$Simulations == 10000L),
+      identical(cfg$PrimaryMarginalFramework, settings$PrimaryFramework),
+      identical(cfg$PrimaryMarginalScheme, settings$PrimaryScheme),
+      identical(cfg$PrimaryDependenceRoute, settings$PrimaryRoute),
+      identical(simulation$GASStatesResetAtWeeklyRefit, FALSE),
+      isTRUE(simulation$PreUpdateDependenceParametersUsed),
+      isTRUE(simulation$OriginalMarginalSpecificationsRetained),
+      isTRUE(simulation$OriginalCopulaSpecificationsRetained),
+      identical(simulation$WeeklySchedule, weekly_schedule),
+      identical(as.Date(simulation$EstimationDates), estimation_dates),
+      nrow(weekly_schedule) == 45L,
+      all(weekly_schedule$ForecastObservations == c(rep(7L, 44L), 2L)),
+      nrow(audit) == 2L,
+      all(c("Script", "AdaptiveRoutes", "ScheduledRefits", "SuccessfulRefits",
+            "FallbackBlocks", "FallbackForecasts", "MaximumAgeDays", "Valid") %in% names(audit)),
+      all(as.integer(as.character(audit$Script)) == c(9L, 11L)),
+      all(audit$Valid),
+      all(audit$AdaptiveRoutes == c(288L, 240L)),
+      all(audit$ScheduledRefits == nrow(weekly_schedule) * audit$AdaptiveRoutes),
+      all(audit$ScheduledRefits == audit$SuccessfulRefits + audit$FallbackBlocks),
+      all(audit$FallbackForecasts >= 0),
+      all(audit$FallbackForecasts <= settings$RefitDays * audit$FallbackBlocks)
+    )
+    audit
+  }
+
+  weekly_input_audit <- validate_weekly_input(simulation)
+  write_table(weekly_schedule, "01a_WeeklyForecastSchedule")
+  write_table(weekly_input_audit, "01b_WeeklyInputAudit")
+  print(weekly_input_audit, row.names = FALSE)
+
+  announce("Weekly refits and one-day forecast horizon validated.")
+
+################################################################################
+# 3.6 Marginal Refit History
+################################################################################
+
+  # A failed refit leaves the previous coefficients in place. Before the first
+  # successful refit, these come from the original 731-day sample.
+  check_active_window <- function(a) {
+    a <- as.data.frame(a)
+    stopifnot(
+      all(c("Date", "Week", "EstimationStart", "EstimationEnd",
+            "WeeklyRefitSuccessful", "AdaptiveFallback", "ParameterAgeDays") %in% names(a)),
+      nrow(a) == n_test,
+      all(as.Date(a$Date) == forecast_dates),
+      all(as.character(a$Week) == weekly_schedule$Week[block_id]),
+      all(a$AdaptiveFallback == !a$WeeklyRefitSuccessful)
+    )
+
+    ok <- as.logical(a$WeeklyRefitSuccessful[!duplicated(block_id)])
+    last <- cummax(ifelse(ok, seq_along(ok), 0L))
+    active <- 1L + last[block_id]
+    start <- c(min(estimation_dates), weekly_schedule$EstimationStart)
+    end <- c(max(estimation_dates), weekly_schedule$EstimationEnd)
+    stopifnot(
+      all(a$WeeklyRefitSuccessful == ok[block_id]),
+      all(as.Date(a$EstimationStart) == start[active]),
+      all(as.Date(a$EstimationEnd) == end[active]),
+      all(a$ParameterAgeDays == as.integer(forecast_dates - end[active]))
+    )
+    invisible(TRUE)
+  }
+
+  recover_marginal_history <- function(store) {
+    rows <- list()
+    for (framework in c("BIC", "AIC")) {
+      for (ph in 1:24) {
+        key <- sprintf("%s_Adaptive_PH%02d", framework, ph)
+        stopifnot(setequal(names(store[[key]]), zones))
+        for (zone in zones) {
+          a <- as.data.frame(store[[key]][[zone]])
+          check_active_window(a)
+          stopifnot(
+            all(a$Framework == framework),
+            all(a$Scheme == "Adaptive"),
+            all(a$Zone == zone),
+            all(a$PH == ph),
+            length(unique(a$Distribution)) == 1L
+          )
+          rows[[length(rows) + 1L]] <- data.frame(
+            Framework = framework,
+            Zone = zone,
+            PH = ph,
+            Distribution = as.character(a$Distribution),
+            Date = forecast_dates,
+            Block = block_id,
+            Fallback = as.logical(a$AdaptiveFallback),
+            OriginalFit = as.Date(a$EstimationStart) == min(estimation_dates),
+            AgeDays = a$ParameterAgeDays
+          )
+        }
+      }
+    }
+    result <- do.call(rbind, rows)
+    stopifnot(
+      nrow(result) == 288L * n_test,
+      sum(result$Fallback) == weekly_input_audit$FallbackForecasts[1L],
+      sum(result$Fallback[result$Date %in% week_starts]) ==
+        weekly_input_audit$FallbackBlocks[1L],
+      max(result$AgeDays) == weekly_input_audit$MaximumAgeDays[1L]
+    )
+    result
+  }
+
+  marginal_history <- as.data.table(
+    recover_marginal_history(simulation$SimulationReproduction$MarginalStore)
+  )
+
+################################################################################
+# 3.7 Forecast Records and Model Identifiers
+################################################################################
+
+  required_forecast_columns <- c(
+    "ForecastID",
+    "ModelID",
+    "Framework",
+    "Scheme",
+    "Dimension",
+    "FamilyCode",
+    "Family",
+    "Type",
+    "PairID",
+    "Pair",
+    "PH",
+    "Date",
+    "Week",
+    "ForecastOrigin",
+    "StateInformationEnd",
+    "Simulations",
+    "PrimarySelected",
+    "NumericallyRecovered",
+    "RealizedSpread",
+    "PredictiveMean",
+    "PredictiveVariance",
+    "SimulatedVariance",
+    "CRPS",
+    "ForecastError",
+    "AbsoluteError",
+    "SquaredError",
+    "PredictivePIT",
+    "PITLower",
+    "PITUpper",
+    "Q01",
+    "Q025",
+    "Q05",
+    "Q10",
+    "Median",
+    "Q90",
+    "Q95",
+    "Q975",
+    "Q99",
+    "Covered95",
+    "IntervalWidth95",
+    "BacktestEligible",
+    "DSTAdjusted",
+    "AnyMarginalFallback",
+    "Valid"
+  )
+
+  # Retain only the fields needed for scoring and matching.
+  forecast_source <- simulation$Forecasts
+  setDT(forecast_source)
+  stopifnot(all(required_forecast_columns %in% names(forecast_source)))
+
+  forecasts <- forecast_source[, ..required_forecast_columns]
+
+  route_map <- as.data.table(simulation$RouteMap)
+  model_grid <- as.data.table(simulation$ModelGrid)
+  benchmarks <- as.data.table(simulation$ExtendedBenchmarks)
+  direct_primary <- as.data.table(simulation$PrimaryDirectForecasts)
+
+  recovered_ids <- as.character(simulation$NumericallyRecoveredForecastIDs)
+
+  simulation_source_summary <- simulation$ExtendedBenchmarkEvaluation
+
+  rm(simulation, forecast_source)
+  invisible(gc())
+
+  announce("Required predictive distribution records recovered.")
+
+################################################################################
+# 3.8 Supplementary Results from Script 12
+################################################################################
+
+  supplementary <- readRDS(source_paths[["SupplementarySimulation"]])
+
+  stopifnot(
+    isTRUE(supplementary$SupplementaryAnalysisCompleted),
+    isTRUE(supplementary$SourceCheckpointsChanged == FALSE),
+    isTRUE(supplementary$PrimaryResultsChanged == FALSE),
+    supplementary$AdditionalEstimations == 0L,
+    supplementary$AdditionalSimulations == 0L,
+    identical(
+      supplementary$SourceMD5[["PredictiveSimulation"]],
+      source_hashes[["PredictiveSimulation"]]
+    )
+  )
+
+  stopifnot(
+    isTRUE(supplementary$Settings$WindowDays == settings$WindowDays),
+    isTRUE(supplementary$Settings$RefitDays == settings$RefitDays),
+    identical(supplementary$SourceMD5[["SimulationCompletion"]],
+              source_log_hashes[["PredictiveSimulation"]])
+  )
+
+  for (nm in c(
+    "MarginalForecasting", "DependenceForecasting", "DirectSpreadForecasting"
+  )) {
+    stopifnot(identical(supplementary$SourceMD5[[nm]], source_hashes[[nm]]))
+  }
+
+  daily_reference <- as.data.table(supplementary$CumulativeDependenceComparison)
+  same_family_audit <- as.data.table(supplementary$SameFamilyComparatorAudit)
+  supplementary_summary <- supplementary$Summary
+  dependence_comparison_summary <- supplementary$DependenceComparisonSummary
+  dependence_model_comparison <- supplementary$DependenceModelComparison
+  primary_gas_comparison <- supplementary$PrimaryGASComparison
+  same_family_comparison <- supplementary$SameFamilyComparison
+  gas_recovery_sensitivity <- supplementary$GASRecoverySensitivity
+  monte_carlo_candidates <- supplementary$SimulationSensitivityCandidates
+
+  rm(supplementary)
+  invisible(gc())
+  source_validation[,
+    CrossCheckpointValidated := Source %in% c(
+        "MarginalForecasting",
+        "DependenceForecasting",
+        "DirectSpreadForecasting",
+        "PredictiveSimulation"
+      )
+  ]
+  stopifnot(
+    all(
+      source_validation$HistoricalChecksumVerified |
+        source_validation$CrossCheckpointValidated
+    )
+  )
+  write_table(source_validation, "01_SourceCheckpointValidation")
+
+  announce("All forecasting source validations: PASSED")
+
+
+################################################################################
+# 4. FORECAST ALIGNMENT
+################################################################################
+
+################################################################################
+# 4.1 Dates, Delivery Hours and Eligibility
+################################################################################
+
+  forecasts[, Date := as.Date(Date)]
+  benchmarks[, Date := as.Date(Date)]
+  direct_primary[, Date := as.Date(Date)]
+  forecasts[, PH := normalize_ph(PH)]
+  benchmarks[, PH := normalize_ph(PH)]
+  direct_primary[, PH := normalize_ph(PH)]
+  benchmarks[, Block := block_id[match(Date, forecast_dates)]]
+  benchmarks[, Week := weekly_schedule$Week[Block]]
+  setkey(forecasts, ForecastID, PairID, Date)
+
+  stopifnot(
+    all(forecasts$Valid),
+    nrow(forecasts) == 1249920L,
+    !anyDuplicated(forecasts[, .(ForecastID, PairID, Date)]),
+    nrow(benchmarks) == 297600L,
+    uniqueN(benchmarks$Benchmark) == 8L,
+    !anyDuplicated(benchmarks[, .(Benchmark, PairID, Date)]),
+    all(is.finite(benchmarks$RealizedSpread)),
+    all(is.finite(benchmarks$PredictiveMean)),
+    all(is.finite(benchmarks$CRPS)),
+    all(benchmarks$CRPS >= 0),
+    all(is.finite(benchmarks$PredictiveVariance)),
+    all(benchmarks$PredictiveVariance >= 0)
+  )
+
+################################################################################
+# 4.2 Benchmark Definitions
+################################################################################
+
+  # Adaptive denotes weekly re-estimation on a rolling 365-day window.
+  benchmark_metadata <- data.table(
+    Benchmark = c(
+      "DirectBICFixed",
+      "DirectBICAdaptive",
+      "HistoricalEmpirical",
+      "MixedConvergence",
+      "IndirectBivariateBICFixed",
+      "IndirectBivariateBICAdaptive",
+      "IndirectMultivariateBICFixed",
+      "IndirectMultivariateBICAdaptive"
+    ),
+    Architecture = c(
+      "Direct",
+      "Direct",
+      "Empirical",
+      "Mixed",
+      "IndirectBivariate",
+      "IndirectBivariate",
+      "IndirectMultivariate",
+      "IndirectMultivariate"
+    ),
+    Scheme = c(
+      "Fixed",
+      "Adaptive",
+      "Fixed",
+      "Fixed",
+      "Fixed",
+      "Adaptive",
+      "Fixed",
+      "Adaptive"
+    ),
+    ContinuousDistribution = c(TRUE, TRUE, FALSE, FALSE, TRUE, TRUE, TRUE, TRUE),
+    PrimarySpecification = c(TRUE, FALSE, TRUE, TRUE, TRUE, FALSE, TRUE, FALSE)
+  )
+
+  stopifnot(setequal(benchmarks$Benchmark, benchmark_metadata$Benchmark))
+  benchmark_metadata[, RefitFrequency := ifelse(Scheme == "Adaptive", "Weekly", "Fixed")]
+  benchmark_metadata[, RollingWindowDays := ifelse(
+    Scheme == "Adaptive", settings$WindowDays, NA_integer_
+  )]
+
+  benchmarks <- merge(
+    benchmarks,
+    benchmark_metadata,
+    by = "Benchmark",
+    all.x = TRUE,
+    sort = FALSE
+  )
+  write_table(benchmark_metadata, "02_BenchmarkDefinitions")
+
+################################################################################
+# 4.3 Common Observations across Benchmarks
+################################################################################
+
+  alignment_audit <- benchmarks[,
+    .(
+      Benchmarks = .N,
+      DistinctRealizedSpreads = uniqueN(RealizedSpread),
+      MaximumRealizedSpreadDifference = max(RealizedSpread) - min(RealizedSpread),
+      DistinctEligibilityFlags = uniqueN(BacktestEligible),
+      DistinctDSTFlags = uniqueN(DSTAdjusted)
+    ),
+    by = .(PairID, Date)
+  ]
+
+  stopifnot(
+    nrow(alignment_audit) == 37200L,
+    all(alignment_audit$Benchmarks == 8L),
+    all(alignment_audit$MaximumRealizedSpreadDifference <= settings$Tolerance),
+    all(alignment_audit$DistinctEligibilityFlags == 1L),
+    all(alignment_audit$DistinctDSTFlags == 1L)
+  )
+
+  eligibility_audit <- benchmarks[,
+    .(
+      Observations = .N,
+      EligibleObservations = sum(BacktestEligible == 1),
+      ExcludedObservations = sum(BacktestEligible != 1),
+      DSTAdjustedObservations = sum(DSTAdjusted == 1)
+    ),
+    by = Benchmark
+  ]
+
+  stopifnot(
+    all(eligibility_audit$Observations == settings$ExpectedBenchmarkObservations),
+    all(
+      eligibility_audit$EligibleObservations == settings$ExpectedEligibleObservations
+    ),
+    !any(benchmarks$DSTAdjusted == 1 & benchmarks$BacktestEligible == 1)
+  )
+
+  write_table(alignment_audit, "03_ForecastAlignmentAudit")
+  write_table(eligibility_audit, "04_BacktestEligibilityAudit")
+
+################################################################################
+# 4.4 Realised Spreads and Forecast Quantiles
+################################################################################
+
+  # Verify spreads and eligibility flags for all hours, including DST changes.
+  check_targets <- function(a, reference) {
+    index <- match(
+      paste(a$PairID, as.integer(a$Date)),
+      paste(reference$PairID, as.integer(reference$Date))
+    )
+    stopifnot(
+      !anyNA(index),
+      all(a$PH == reference$PH[index]),
+      all(as.character(a$Pair) == as.character(reference$Pair[index])),
+      all(a$BacktestEligible == reference$BacktestEligible[index]),
+      all(a$DSTAdjusted == reference$DSTAdjusted[index]),
+      max(abs(a$RealizedSpread - reference$RealizedSpread[index])) <= settings$Tolerance
+    )
+    invisible(TRUE)
+  }
+
+  target_panel <- benchmarks[
+    Benchmark == settings$MainBenchmark,
+    .(PairID, Pair, PH, Date, RealizedSpread, BacktestEligible, DSTAdjusted)
+  ]
+
+  stopifnot(
+    all(target_panel$PH %in% 1:24),
+    setequal(target_panel$Pair, paste0(local_zones, "-DE")),
+    all(target_panel$PairID == sprintf(
+      "%s_PH%02d", sub("-DE$", "_DE", target_panel$Pair), target_panel$PH
+    )),
+    all(target_panel$Date %in% forecast_dates),
+    all(target_panel$BacktestEligible == !as.logical(target_panel$DSTAdjusted)),
+    uniqueN(target_panel$PairID) == 120L,
+    all(table(target_panel$PairID) == n_test),
+    all(forecasts$Valid),
+    all(is.finite(forecasts$CRPS) & forecasts$CRPS >= 0),
+    all(is.finite(forecasts$PredictiveVariance) & forecasts$PredictiveVariance >= 0),
+    all(forecasts$ForecastOrigin == forecasts$Date - 1L),
+    all(forecasts$StateInformationEnd == forecasts$Date - 1L),
+    all(
+      forecasts$Week ==
+        weekly_schedule$Week[block_id[match(forecasts$Date, forecast_dates)]]
+    ),
+    all(forecasts$Simulations == 10000L),
+    setequal(forecasts$ForecastID, model_grid$ForecastID),
+    all(forecasts$PrimarySelected == (forecasts$ForecastID %in%
+      route_map$ForecastID[route_map$Primary == TRUE])),
+    all(forecasts$NumericallyRecovered == (forecasts$ForecastID %in% recovered_ids)),
+    !anyDuplicated(route_map$RouteID),
+    !anyDuplicated(model_grid$ForecastID),
+    all(route_map$ForecastID %in% model_grid$ForecastID),
+    all(direct_primary$ForecastOrigin == direct_primary$Date - 1L),
+    all(direct_primary$StateInformationEnd == direct_primary$Date - 1L)
+  )
+
+  check_targets(benchmarks, target_panel)
+  check_targets(forecasts, target_panel)
+  check_targets(direct_primary, target_panel)
+
+  check_quantiles <- function(x) {
+    columns <- c("Q01", "Q025", "Q05", "Q10", "Median", "Q90", "Q95", "Q975", "Q99")
+    stopifnot(all(columns %in% names(x)))
+    for (j in seq_along(columns)) {
+      current <- x[[columns[j]]]
+      stopifnot(all(is.finite(current)))
+      if (j > 1L) stopifnot(all(current >= previous - settings$Tolerance))
+      previous <- current
+    }
+    stopifnot(
+      all(x$Covered95 == (x$RealizedSpread >= x$Q025 & x$RealizedSpread <= x$Q975)),
+      max(abs(x$IntervalWidth95 - (x$Q975 - x$Q025))) <= settings$Tolerance
+    )
+    invisible(TRUE)
+  }
+
+  check_quantiles(benchmarks)
+  check_quantiles(forecasts)
+
+################################################################################
+# 4.5 Reconstruction of Forecast Errors
+################################################################################
+
+  error_audit <- data.table(
+    MaximumForecastErrorDiscrepancy = max(
+      abs(
+        benchmarks$ForecastError -
+          (benchmarks$RealizedSpread - benchmarks$PredictiveMean)
+      )
+    ),
+    MaximumAbsoluteErrorDiscrepancy = max(
+      abs(
+        benchmarks$AbsoluteError -
+          abs(benchmarks$RealizedSpread - benchmarks$PredictiveMean)
+      )
+    ),
+    MaximumSquaredErrorRelativeDiscrepancy = max(
+      abs(
+        benchmarks$SquaredError -
+          (benchmarks$RealizedSpread - benchmarks$PredictiveMean)^2
+      ) / pmax(1,
+          abs(benchmarks$SquaredError)
+        )
+    )
+  )
+
+  stopifnot(
+    error_audit$MaximumForecastErrorDiscrepancy <= settings$Tolerance,
+    error_audit$MaximumAbsoluteErrorDiscrepancy <= settings$Tolerance,
+    error_audit$MaximumSquaredErrorRelativeDiscrepancy <= settings$Tolerance
+  )
+  write_table(error_audit, "05_ForecastErrorReconstructionAudit")
+
+  announce("Matched forecast alignment: PASSED")
+
+
+################################################################################
+# 5. POINT FORECAST ACCURACY
+################################################################################
+
+################################################################################
+# 5.1 Errors by Market Pair and Delivery Hour
+################################################################################
+
+  # Exclude the two adjusted hours per pair. Keep forecasts after failed refits.
+  eligible <- benchmarks[BacktestEligible == 1]
+  stopifnot(nrow(eligible) == 8L * 37190L)
+
+  point_evaluation <- function(a, groups) {
+    a[,
+      .(
+        Observations = .N,
+        MeanRealizedSpread = mean(RealizedSpread),
+        MeanPredictedSpread = mean(PredictiveMean),
+        MeanForecastError = mean(ForecastError),
+        MAE = mean(AbsoluteError),
+        MedianAbsoluteError = median(AbsoluteError),
+        MSE = mean(SquaredError),
+        RMSE = sqrt(mean(SquaredError)),
+        ErrorSD = sd(ForecastError),
+        MaximumAbsoluteError = max(AbsoluteError),
+        SignAccuracyNonzero = {
+          nonzero <- abs(RealizedSpread) > settings$ZeroTolerance
+          if (any(nonzero)) {
+            mean(sign(PredictiveMean[nonzero]) == sign(RealizedSpread[nonzero]))
+          } else {
+            NA_real_
+          }
+        }
+      ),
+      by = groups
+    ]
+  }
+
+  point_overall <- point_evaluation(eligible, "Benchmark")
+  point_market <- point_evaluation(eligible, c("Benchmark", "Pair"))
+  point_hour <- point_evaluation(eligible, c("Benchmark", "PH"))
+  point_pair_hour <- point_evaluation(
+    eligible,
+    c("Benchmark", "PairID", "Pair", "PH")
+  )
+  setorder(point_overall, RMSE)
+  write_table(point_overall, "06_OverallPointForecastEvaluation")
+  write_table(point_market, "07_MarketPointForecastEvaluation")
+  write_table(point_hour, "08_HourlyPointForecastEvaluation")
+  write_table(point_pair_hour, "09_PairHourPointForecastEvaluation")
+
+  cat("\nOVERALL POINT FORECAST EVALUATION\n")
+  print(point_overall, digits = 7)
+
+################################################################################
+# 5.2 Equality of Forecast Means across Copulas
+################################################################################
+
+  # With common margins, the expected spread is the difference of the means.
+  point_equivalence <- forecasts[,
+    .(
+      Forecasts = .N,
+      MaximumMeanDifference = max(PredictiveMean) - min(PredictiveMean),
+      MaximumSquaredErrorDifference = max(SquaredError) - min(SquaredError)
+    ),
+    by = .(Framework, Scheme, PairID, Date)
+  ]
+
+  stopifnot(
+    nrow(point_equivalence) == 4L * 37200L,
+    all(point_equivalence$MaximumMeanDifference <= settings$Tolerance),
+    all(point_equivalence$MaximumSquaredErrorDifference <= settings$Tolerance)
+  )
+  write_table(point_equivalence, "10_CopulaInvariantPointForecastAudit")
+
+  announce("Copula-invariant analytical point forecasts: PASSED")
+
+
+################################################################################
+# 6. DISTRIBUTIONAL AND VARIANCE FORECASTS
+################################################################################
+
+################################################################################
+# 6.1 Quantile Losses and Interval Scores
+################################################################################
+
+  # CRPS comes from the forecast files. Use the saved quantiles to score
+  # both tails and the central prediction intervals.
+  add_distribution_scores <- function(x) {
+    a <- copy(x)
+
+    a[, QLoss01 := quantile_loss(RealizedSpread, Q01, 0.01)]
+    a[, QLoss05 := quantile_loss(RealizedSpread, Q05, 0.05)]
+    a[, QLoss10 := quantile_loss(RealizedSpread, Q10, 0.10)]
+    a[, QLoss90 := quantile_loss(RealizedSpread, Q90, 0.90)]
+    a[, QLoss95 := quantile_loss(RealizedSpread, Q95, 0.95)]
+    a[, QLoss99 := quantile_loss(RealizedSpread, Q99, 0.99)]
+
+    a[, IntervalScore90 := interval_score(RealizedSpread, Q05, Q95, 0.10)]
+    a[, IntervalScore95 := interval_score(RealizedSpread, Q025, Q975, 0.05)]
+    a[, IntervalScore98 := interval_score(RealizedSpread, Q01, Q99, 0.02)]
+
+    stopifnot(
+      all(a$QLoss01 >= 0),
+      all(a$QLoss05 >= 0),
+      all(a$QLoss10 >= 0),
+      all(a$QLoss90 >= 0),
+      all(a$QLoss95 >= 0),
+      all(a$QLoss99 >= 0),
+      all(a$IntervalScore90 >= 0),
+      all(a$IntervalScore95 >= 0),
+      all(a$IntervalScore98 >= 0)
+    )
+    a
+  }
+
+  eligible <- add_distribution_scores(eligible)
+
+################################################################################
+# 6.2 Distributional Scores by Market Pair and Hour
+################################################################################
+
+  distribution_metrics <- c(
+    "CRPS",
+    "QLoss01",
+    "QLoss05",
+    "QLoss10",
+    "QLoss90",
+    "QLoss95",
+    "QLoss99",
+    "IntervalScore90",
+    "IntervalScore95",
+    "IntervalScore98"
+  )
+  loss_metrics <- c("AbsoluteError", "SquaredError", distribution_metrics)
+
+  distribution_evaluation <- function(a, groups) {
+    a[,
+      c(list(Observations = .N), lapply(.SD, mean)),
+      by = groups,
+      .SDcols = distribution_metrics
+    ]
+  }
+
+  distribution_overall <- distribution_evaluation(eligible, "Benchmark")
+  distribution_market <- distribution_evaluation(eligible, c("Benchmark", "Pair"))
+  distribution_hour <- distribution_evaluation(eligible, c("Benchmark", "PH"))
+  distribution_pair_hour <- distribution_evaluation(
+    eligible,
+    c("Benchmark", "PairID", "Pair", "PH")
+  )
+  setorder(distribution_overall, CRPS)
+  write_table(distribution_overall, "11_OverallDistributionalForecastEvaluation")
+  write_table(distribution_market, "12_MarketDistributionalForecastEvaluation")
+  write_table(distribution_hour, "13_HourlyDistributionalForecastEvaluation")
+  write_table(distribution_pair_hour, "14_PairHourDistributionalForecastEvaluation")
+
+  cat("\nOVERALL DISTRIBUTIONAL FORECAST EVALUATION\n")
+  print(distribution_overall, digits = 7)
+
+################################################################################
+# 6.3 Conditional Variance and QLIKE
+################################################################################
+
+  # Squared forecast errors depend on the predicted mean as well as the
+  # conditional variance. QLIKE uses only finite, positive variance forecasts.
+  eligible[,
+    VarianceForecastValid := is.finite(PredictiveVariance) & PredictiveVariance > 0
+  ]
+  eligible[, QLIKE := NA_real_]
+  eligible[
+    VarianceForecastValid == TRUE,
+    QLIKE := log(PredictiveVariance) + SquaredError / PredictiveVariance
+  ]
+  eligible[, VarianceForecastSquaredError := (SquaredError - PredictiveVariance)^2]
+
+  variance_availability <- eligible[,
+    .(
+      Observations = .N,
+      PositiveVarianceForecasts = sum(VarianceForecastValid),
+      ZeroVarianceForecasts = sum(PredictiveVariance == 0),
+      FiniteQLIKE = sum(is.finite(QLIKE))
+    ),
+    by = Benchmark
+  ]
+
+  # Retain a pair, hour and date only if all eight QLIKE scores are valid.
+  variance_common_keys <- eligible[,
+    .(
+      Models = .N,
+      AllVarianceForecastsValid = all(VarianceForecastValid & is.finite(QLIKE))
+    ),
+    by = .(PairID, Date)
+  ][Models == 8L & AllVarianceForecastsValid == TRUE,
+    .(PairID, Date)
+  ]
+
+  variance_sample <- eligible[
+    variance_common_keys,
+    on = .(PairID, Date),
+    nomatch = 0L
+  ]
+  stopifnot(
+    nrow(variance_sample) == 8L * nrow(variance_common_keys),
+    all(is.finite(variance_sample$QLIKE))
+  )
+
+  variance_evaluation <- function(a, groups) {
+    a[,
+      .(
+        Observations = .N,
+        MeanForecastVariance = mean(PredictiveVariance),
+        MeanSquaredInnovation = mean(SquaredError),
+        VarianceRatio = safe_ratio(mean(SquaredError), mean(PredictiveVariance)),
+        MeanQLIKE = mean(QLIKE),
+        VarianceMSE = mean(VarianceForecastSquaredError),
+        VarianceRMSE = sqrt(mean(VarianceForecastSquaredError))
+      ),
+      by = groups
+    ]
+  }
+
+  variance_overall <- variance_evaluation(variance_sample, "Benchmark")
+  variance_market <- variance_evaluation(variance_sample, c("Benchmark", "Pair"))
+  variance_pair_hour <- variance_evaluation(
+    variance_sample,
+    c("Benchmark", "PairID", "Pair", "PH")
+  )
+  setorder(variance_overall, MeanQLIKE)
+  write_table(variance_availability, "15_VarianceForecastAvailability")
+  write_table(variance_overall, "16_OverallVarianceForecastEvaluation")
+  write_table(variance_market, "17_MarketVarianceForecastEvaluation")
+  write_table(variance_pair_hour, "18_PairHourVarianceForecastEvaluation")
+
+  cat("\nCONDITIONAL VARIANCE FORECAST EVALUATION\n")
+  print(variance_overall, digits = 7)
+
+  rm(variance_sample)
+  invisible(gc())
+
+################################################################################
+# 6.4 Comparison with the Scores from Script 12
+################################################################################
+
+  source_benchmark_scores <- as.data.table(simulation_source_summary)
+
+  reconstructed_scores <- merge(
+    point_overall[, .(Benchmark, RMSE)],
+    distribution_overall[, .(Benchmark, CRPS)],
+    by = "Benchmark"
+  )
+
+  score_reconstruction <- merge(
+    source_benchmark_scores[, .(Benchmark, RMSE, CRPS)],
+    reconstructed_scores,
+    by = "Benchmark",
+    suffixes = c("_Original", "_Reconstructed")
+  )
+
+  score_reconstruction[, RMSEDiscrepancy := abs(RMSE_Original - RMSE_Reconstructed)]
+  score_reconstruction[, CRPSDiscrepancy := abs(CRPS_Original - CRPS_Reconstructed)]
+  stopifnot(
+    nrow(score_reconstruction) == 8L,
+    all(score_reconstruction$RMSEDiscrepancy <= settings$Tolerance),
+    all(score_reconstruction$CRPSDiscrepancy <= settings$Tolerance)
+  )
+  write_table(score_reconstruction, "19_OriginalBenchmarkScoreReconstruction")
+
+  announce("Original Script 12 benchmark scores reproduced.")
+
+
+################################################################################
+# 7. OUT-OF-SAMPLE R-SQUARED AND FORECAST SKILL
+################################################################################
+
+################################################################################
+# 7.1 Losses Relative to a Common Benchmark
+################################################################################
+
+  # Skill equals one minus the ratio of model loss to benchmark loss.
+  # For out-of-sample R-squared, the loss is the squared forecast error.
+  construct_reference_comparison <- function(data, reference_name) {
+    ref <- data[
+      Benchmark == reference_name,
+      c("PairID", "Date", loss_metrics),
+      with = FALSE
+    ]
+    stopifnot(nrow(ref) == 37190L, !anyDuplicated(ref[, .(PairID, Date)]))
+    setnames(ref, loss_metrics, paste0("Reference", loss_metrics))
+    a <- merge(data, ref, by = c("PairID", "Date"), all.x = TRUE, sort = FALSE)
+    stopifnot(
+      nrow(a) == nrow(data),
+      all(is.finite(a$ReferenceSquaredError)),
+      all(is.finite(a$ReferenceCRPS))
+    )
+    a[, ReferenceBenchmark := reference_name]
+    a[, SquaredErrorImprovement := ReferenceSquaredError - SquaredError]
+    a[, CRPSImprovement := ReferenceCRPS - CRPS]
+    a
+  }
+
+################################################################################
+# 7.2 Relative Accuracy by Market Pair and Hour
+################################################################################
+
+  reference_evaluation <- function(a, groups) {
+    a[,
+      .(
+        Observations = .N,
+        SSE = sum(SquaredError),
+        ReferenceSSE = sum(ReferenceSquaredError),
+        R2OOS = 1 - safe_ratio(sum(SquaredError), sum(ReferenceSquaredError)),
+        MAESkill = 1 - safe_ratio(sum(AbsoluteError), sum(ReferenceAbsoluteError)),
+        CRPSSkill = 1 - safe_ratio(sum(CRPS), sum(ReferenceCRPS)),
+        MeanSquaredErrorImprovement = mean(SquaredErrorImprovement),
+        MeanCRPSImprovement = mean(CRPSImprovement)
+      ),
+      by = groups
+    ]
+  }
+
+################################################################################
+# 7.3 Historical and Fixed Direct Benchmarks
+################################################################################
+
+  reference_names <- c(settings$MainBenchmark, settings$SecondaryBenchmark)
+  r2_overall_list <- list()
+  r2_market_list <- list()
+  r2_hour_list <- list()
+  r2_pair_hour_list <- list()
+
+  for (reference_name in reference_names) {
+    a <- construct_reference_comparison(eligible, reference_name)
+    r2_overall_list[[reference_name]] <-
+      reference_evaluation(a, c("Benchmark", "ReferenceBenchmark"))
+    r2_market_list[[reference_name]] <-
+      reference_evaluation(a, c("Benchmark", "ReferenceBenchmark", "Pair"))
+    r2_hour_list[[reference_name]] <-
+      reference_evaluation(a, c("Benchmark", "ReferenceBenchmark", "PH"))
+    r2_pair_hour_list[[reference_name]] <-
+      reference_evaluation(
+        a,
+        c("Benchmark", "ReferenceBenchmark", "PairID", "Pair", "PH")
+      )
+    rm(a)
+    announce(paste("Relative performance evaluated against:", reference_name))
+  }
+
+  r2_overall <- rbindlist(r2_overall_list)
+  r2_market <- rbindlist(r2_market_list)
+  r2_hour <- rbindlist(r2_hour_list)
+  r2_pair_hour <- rbindlist(r2_pair_hour_list)
+
+  stopifnot(
+    nrow(r2_overall) == 16L,
+    nrow(r2_pair_hour) == 1920L,
+    all(abs(r2_overall[Benchmark == ReferenceBenchmark, R2OOS]) <= settings$Tolerance)
+  )
+
+  write_table(r2_overall, "20_OverallOutOfSampleR2")
+  write_table(r2_market, "21_MarketOutOfSampleR2")
+  write_table(r2_hour, "22_HourlyOutOfSampleR2")
+  write_table(r2_pair_hour, "23_PairHourOutOfSampleR2")
+
+  cat("\nOUT-OF-SAMPLE R-SQUARED\n")
+  print(r2_overall, digits = 7)
+
+
+################################################################################
+# 8. PROBABILITY INTEGRAL TRANSFORMS
+################################################################################
+
+################################################################################
+# 8.1 Randomised Ranks for Simulated Spreads
+################################################################################
+
+  # Use the randomised ranks from Script 12 for all four copula benchmarks.
+  get_route_ids <- function(
+      framework_name,
+      scheme_name,
+      dimension_value,
+      route_name
+  ) {
+    ids <- route_map[
+      Framework == framework_name &
+        Scheme == scheme_name & Dimension == dimension_value & Route == route_name,
+      unique(ForecastID)
+    ]
+    expected <- if (dimension_value == 2L) {
+      120L
+    } else {
+      24L
+    }
+    if (length(ids) != expected) {
+      stop(
+        "Unexpected route count: ",
+        framework_name,
+        " | ",
+        scheme_name,
+        " | ",
+        dimension_value,
+        " | ",
+        route_name,
+        " | Found ",
+        length(ids),
+        " | Expected ",
+        expected
+      )
+    }
+    ids
+  }
+
+  pit_indirect_list <- list()
+
+  for (scheme_name in c("Fixed", "Adaptive")) {
+    for (dimension_value in c(2L, 6L)) {
+      ids <- get_route_ids("BIC", scheme_name, dimension_value, "FinalBIC")
+      benchmark_name <- paste0(
+        if (dimension_value == 2L) {
+          "IndirectBivariateBIC"
+        } else {
+          "IndirectMultivariateBIC"
+        },
+        scheme_name
+      )
+      a <- forecasts[
+        ForecastID %in% ids & BacktestEligible == 1,
+        .(PairID, Pair, PH, Date, PITRaw = PredictivePIT)
+      ]
+      stopifnot(nrow(a) == 37190L)
+      a[, Benchmark := benchmark_name]
+      a[, PITMethod := "RandomizedMonteCarloRank"]
+      pit_indirect_list[[benchmark_name]] <- a
+    }
+  }
+
+  pit_indirect <- rbindlist(pit_indirect_list)
+
+################################################################################
+# 8.2 PITs for Direct and Empirical Forecasts
+################################################################################
+
+  # Reuse the uniforms from Script 11. Drawing new values would change the
+  # PITs at probability masses, including zero spreads.
+  verify_direct_pit <- function(a) {
+    stopifnot(
+      all(c("PITLower", "PITUpper", "PITRandomizer",
+            "RandomizedPITRaw", "RandomizedPIT") %in% names(a)),
+      all(a$PITLower >= 0),
+      all(a$PITUpper <= 1),
+      all(a$PITLower <= a$PITUpper),
+      all(a$PITRandomizer >= 0 & a$PITRandomizer <= 1)
+    )
+
+    raw <- a$PITLower + a$PITRandomizer * (a$PITUpper - a$PITLower)
+    bounded <- pmin(1 - settings$PITEpsilon, pmax(settings$PITEpsilon, raw))
+    stopifnot(
+      max(abs(raw - a$RandomizedPITRaw)) <= 1e-14,
+      max(abs(bounded - a$RandomizedPIT)) <= 1e-14
+    )
+    invisible(TRUE)
+  }
+
+  verify_direct_pit(direct_primary)
+
+  pit_direct <- direct_primary[
+    BacktestEligible == 1,
+    .(
+      PairID,
+      Pair,
+      PH,
+      Date,
+      Benchmark,
+      PITRaw = RandomizedPITRaw,
+      PITMethod = ifelse(
+        Benchmark %in% c("HistoricalEmpirical", "MixedConvergence"),
+        "StoredRandomizedCDFBounds",
+        "StoredContinuousCDF"
+      )
+    )
+  ]
+
+  pit_availability <- pit_direct[,
+    .(
+      Observations = .N,
+      AtomicDistribution = PITMethod[1L] == "StoredRandomizedCDFBounds",
+      PITAvailable = all(is.finite(PITRaw)),
+      PITMethod = PITMethod[1L]
+    ),
+    by = Benchmark
+  ]
+
+################################################################################
+# 8.3 Combined PIT Sample
+################################################################################
+
+  pit_records <- rbindlist(list(pit_indirect, pit_direct), use.names = TRUE)
+  stopifnot(
+    nrow(pit_availability) == 4L,
+    all(pit_availability$Observations == settings$ExpectedEligibleObservations),
+    all(pit_availability$PITAvailable),
+    setequal(pit_records$Benchmark, eligible$Benchmark),
+    nrow(pit_records) == nrow(eligible),
+    all(pit_records$PITRaw >= 0 & pit_records$PITRaw <= 1)
+  )
+
+  # Keep the raw PITs for the uniformity tests. Bound them for qnorm.
+  pit_records[,
+    PITClipped := PITRaw < settings$PITEpsilon | PITRaw > 1 - settings$PITEpsilon
+  ]
+  pit_records[, PIT := pmin(1 - settings$PITEpsilon, pmax(settings$PITEpsilon, PITRaw))]
+  pit_records[, NormalPIT := qnorm(PIT)]
+
+  stopifnot(
+    all(is.finite(pit_records$PIT)),
+    all(pit_records$PIT > 0),
+    all(pit_records$PIT < 1),
+    all(is.finite(pit_records$NormalPIT)),
+    !anyDuplicated(pit_records[, .(Benchmark, PairID, Date)])
+  )
+
+  write_table(pit_availability, "24_DirectPITAvailability")
+
+################################################################################
+# 8.4 Deviations from Uniformity
+################################################################################
+
+  ks_distance <- function(u) {
+    u <- sort(u)
+    n <- length(u)
+    if (!n) {
+      return(NA_real_)
+    }
+    max(seq_len(n) / n - u, u - (seq_len(n) - 1) / n)
+  }
+
+  pit_descriptive <- function(a, groups) {
+    a[,
+      .(
+        Observations = .N,
+        MeanPIT = mean(PITRaw),
+        VariancePIT = var(PITRaw),
+        MeanNormalPIT = mean(NormalPIT),
+        VarianceNormalPIT = var(NormalPIT),
+        KSUniformDistance = ks_distance(PITRaw),
+        Lower01Frequency = mean(PITRaw <= 0.01),
+        Lower05Frequency = mean(PITRaw <= 0.05),
+        Upper95Frequency = mean(PITRaw >= 0.95),
+        Upper99Frequency = mean(PITRaw >= 0.99),
+        PITClips = sum(PITClipped)
+      ),
+      by = groups
+    ]
+  }
+
+  pit_overall <- pit_descriptive(pit_records, "Benchmark")
+  pit_market <- pit_descriptive(pit_records, c("Benchmark", "Pair"))
+  pit_pair_hour <- pit_descriptive(
+    pit_records,
+    c("Benchmark", "PairID", "Pair", "PH")
+  )
+  write_table(pit_overall, "25_OverallPITDiagnostics")
+  write_table(pit_market, "26_MarketPITDiagnostics")
+  write_table(pit_pair_hour, "27_PairHourPITDiagnostics")
+
+################################################################################
+# 8.5 Uniformity and Serial Dependence by Market Pair and Hour
+################################################################################
+
+  # Skip the KS p-value if any raw PITs are exactly equal. Ljung-Box
+  # lags count consecutive eligible observations within each series.
+  pit_test_one <- function(a) {
+    setorder(a, Date)
+    u <- a$PITRaw
+    z <- a$NormalPIT
+    n <- length(u)
+    ties <- anyDuplicated(u) > 0L
+    ks_p <- NA_real_
+    if (!ties && n >= 50L && all(u >= 0 & u <= 1)) {
+      ks_p <- tryCatch(
+        suppressWarnings(ks.test(u, "punif", exact = FALSE)$p.value),
+        error = function(e) NA_real_
+      )
+    }
+    result <- list(
+      data.table(
+        Test = "KSUniformity",
+        Lag = NA_integer_,
+        Statistic = ks_distance(u),
+        PValue = ks_p,
+        Observations = n,
+        ExactPITTies = ties
+      )
+    )
+    for (lag_value in settings$PITLags) {
+      variables <- list(
+        PIT = u,
+        NormalPIT = z,
+        SquaredNormalPIT = z^2
+      )
+      for (nm in names(variables)) {
+        x <- variables[[nm]]
+        test_result <- tryCatch(
+          {
+            if (length(x) <= lag_value || !is.finite(var(x)) || var(x) <= 0) {
+              stop("Insufficient variation.")
+            }
+            Box.test(x, lag = lag_value, type = "Ljung-Box")
+          },
+          error = function(e) NULL
+        )
+        result[[length(result) + 1L]] <-
+          data.table(
+            Test = paste0("LjungBox_", nm),
+            Lag = lag_value,
+            Statistic = if (is.null(test_result)) {
+              NA_real_
+            } else {
+              unname(test_result$statistic)
+            },
+            PValue = if (is.null(test_result)) {
+              NA_real_
+            } else {
+              test_result$p.value
+            },
+            Observations = n,
+            ExactPITTies = ties
+          )
+      }
+    }
+    rbindlist(result)
+  }
+
+################################################################################
+# 8.6 Holm Adjustment and Rejection Counts
+################################################################################
+
+  # Apply the Holm adjustment within each benchmark, test and lag.
+  pit_tests <- pit_records[,
+    pit_test_one(copy(.SD)),
+    by = .(Benchmark, PairID, Pair, PH)
+  ]
+
+  pit_tests[,
+    HolmPValue := p.adjust(PValue, method = "holm"),
+    by = .(Benchmark, Test, Lag)
+  ]
+  pit_tests[, NominalRejection := !is.na(PValue) & PValue < 0.05]
+  pit_tests[, HolmRejection := !is.na(HolmPValue) & HolmPValue < 0.05]
+
+  pit_test_summary <- pit_tests[,
+    .(
+      Tests = .N,
+      AvailablePValues = sum(is.finite(PValue)),
+      UnavailablePValues = sum(!is.finite(PValue)),
+      NominalRejections = sum(NominalRejection),
+      HolmRejections = sum(HolmRejection)
+    ),
+    by = .(Benchmark, Test, Lag)
+  ]
+
+  write_table(pit_tests, "28_PairHourNominalPITTests")
+  write_table(pit_test_summary, "29_PITDiagnosticTestSummary")
+
+  cat("\nPREDICTIVE PIT DIAGNOSTICS\n")
+  print(pit_overall, digits = 6)
+
+  announce("Predictive PIT evaluation completed.")
+
+
+################################################################################
+# 9. PREDICTION INTERVALS
+################################################################################
+
+################################################################################
+# 9.1 Central Prediction Intervals
+################################################################################
+
+  interval_specs <- data.table(
+    NominalCoverage = c(0.80, 0.90, 0.95, 0.98),
+    LowerColumn = c("Q10", "Q05", "Q025", "Q01"),
+    UpperColumn = c("Q90", "Q95", "Q975", "Q99")
+  )
+
+################################################################################
+# 9.2 Coverage, Width and Interval Scores
+################################################################################
+
+  interval_evaluation <- function(a, groups) {
+    a[,
+      .(
+        Observations = .N,
+        Coverage = mean(Covered),
+        MeanWidth = mean(Width),
+        MedianWidth = median(Width),
+        MeanIntervalScore = mean(Score),
+        LowerViolationFrequency = mean(LowerViolation),
+        UpperViolationFrequency = mean(UpperViolation),
+        MeanLowerPenalty = mean(LowerPenalty),
+        MeanUpperPenalty = mean(UpperPenalty)
+      ),
+      by = groups
+    ]
+  }
+
+  interval_overall_list <- list()
+  interval_market_list <- list()
+  interval_pair_hour_list <- list()
+
+  for (i in seq_len(nrow(interval_specs))) {
+    nominal <- interval_specs$NominalCoverage[i]
+    alpha <- 1 - nominal
+    lower_column <- interval_specs$LowerColumn[i]
+    upper_column <- interval_specs$UpperColumn[i]
+    a <- eligible[,
+      .(
+        Benchmark,
+        PairID,
+        Pair,
+        PH,
+        Date,
+        RealizedSpread,
+        Lower = get(lower_column),
+        Upper = get(upper_column)
+      )
+    ]
+    a[, NominalCoverage := nominal]
+    a[, Width := Upper - Lower]
+    a[, Covered := RealizedSpread >= Lower & RealizedSpread <= Upper]
+    a[, LowerViolation := RealizedSpread < Lower]
+    a[, UpperViolation := RealizedSpread > Upper]
+    a[, LowerPenalty := (2 / alpha) * pmax(Lower - RealizedSpread, 0)]
+    a[, UpperPenalty := (2 / alpha) * pmax(RealizedSpread - Upper, 0)]
+    a[, Score := Width + LowerPenalty + UpperPenalty]
+    stopifnot(
+      all(a$Width >= 0),
+      all(a$Score >= 0),
+      all(
+        as.integer(a$Covered) +
+          as.integer(a$LowerViolation) +
+          as.integer(a$UpperViolation) == 1L
+      )
+    )
+    interval_overall_list[[i]] <-
+      interval_evaluation(a, c("Benchmark", "NominalCoverage"))
+    interval_market_list[[i]] <-
+      interval_evaluation(a, c("Benchmark", "Pair", "NominalCoverage"))
+    interval_pair_hour_list[[i]] <-
+      interval_evaluation(
+        a,
+        c("Benchmark", "PairID", "Pair", "PH", "NominalCoverage")
+      )
+  }
+
+  interval_overall <- rbindlist(interval_overall_list)
+  interval_market <- rbindlist(interval_market_list)
+  interval_pair_hour <- rbindlist(interval_pair_hour_list)
+  interval_overall[, CoverageBias := Coverage - NominalCoverage]
+  interval_overall[,
+    IntervalScoreRank := frank(MeanIntervalScore, ties.method = "min"),
+    by = NominalCoverage
+  ]
+  setorder(interval_overall, NominalCoverage, IntervalScoreRank)
+  stopifnot(
+    nrow(interval_overall) == 32L,
+    nrow(interval_market) == 160L,
+    nrow(interval_pair_hour) == 3840L
+  )
+  write_table(interval_overall, "30_OverallPredictiveIntervalEvaluation")
+  write_table(interval_market, "31_MarketPredictiveIntervalEvaluation")
+  write_table(interval_pair_hour, "32_PairHourPredictiveIntervalEvaluation")
+
+  cat("\n95% PREDICTIVE INTERVAL PERFORMANCE\n")
+  print(interval_overall[NominalCoverage == 0.95], digits = 7)
+
+  rm(a)
+  invisible(gc())
+
+
+################################################################################
+# 10. FIXED AND WEEKLY FORECASTS
+################################################################################
+
+################################################################################
+# 10.1 Matching Forecasts and Calculating Loss Differences
+################################################################################
+
+  # Match each pair, hour and date. Subtract the alternative loss from the
+  # baseline loss, so a positive difference favours the alternative.
+  matched_losses <- function(
+    baseline,
+    alternative,
+    comparison_label,
+    framework_label = NA_character_,
+    scheme_label = NA_character_,
+    require_equal_means = FALSE
+  ) {
+    a <- copy(baseline)
+    b <- copy(alternative)
+    stopifnot(
+      !anyDuplicated(a[, .(PairID, Date)]),
+      !anyDuplicated(b[, .(PairID, Date)])
+    )
+    if (!all(distribution_metrics %in% names(a))) {
+      a <- add_distribution_scores(a)
+    }
+    if (!all(distribution_metrics %in% names(b))) {
+      b <- add_distribution_scores(b)
+    }
+    keep <- c(
+      "PairID",
+      "Date",
+      "Pair",
+      "PH",
+      "RealizedSpread",
+      "PredictiveMean",
+      "BacktestEligible",
+      loss_metrics
+    )
+
+    matched <- merge(
+      a[, ..keep],
+      b[, ..keep],
+      by = c("PairID", "Date"),
+      suffixes = c("_Baseline", "_Alternative"),
+      all = FALSE,
+      sort = FALSE
+    )
+    stopifnot(
+      nrow(matched) == nrow(a),
+      nrow(matched) == nrow(b),
+      all(as.character(matched$Pair_Baseline) == as.character(matched$Pair_Alternative)),
+      all(matched$PH_Baseline == matched$PH_Alternative),
+      all(matched$BacktestEligible_Baseline == matched$BacktestEligible_Alternative),
+      max(
+        abs(matched$RealizedSpread_Baseline - matched$RealizedSpread_Alternative)
+      ) <= settings$Tolerance
+    )
+
+    if (require_equal_means) {
+      stopifnot(
+        max(
+          abs(matched$PredictiveMean_Baseline - matched$PredictiveMean_Alternative)
+        ) <= settings$Tolerance
+      )
+    }
+
+    matched[, Comparison := comparison_label]
+    matched[, Framework := framework_label]
+    matched[, Scheme := scheme_label]
+    matched[, Pair := Pair_Baseline]
+    matched[, PH := PH_Baseline]
+    matched <- matched[BacktestEligible_Baseline == 1]
+
+    for (metric in loss_metrics) {
+      base_column <- paste0(metric, "_Baseline")
+      alt_column <- paste0(metric, "_Alternative")
+      diff_column <- paste0(metric, "Improvement")
+      matched[, (diff_column) := get(base_column) - get(alt_column)]
+    }
+    matched
+  }
+
+################################################################################
+# 10.2 Summary of Matched Losses
+################################################################################
+
+  summarize_matched_losses <- function(a) {
+    model_results <- rbindlist(
+      lapply(
+        loss_metrics,
+        function(metric) {
+          base_column <- paste0(metric, "_Baseline")
+          alt_column <- paste0(metric, "_Alternative")
+          diff_column <- paste0(metric, "Improvement")
+          a[,
+            .(
+              Metric = metric,
+              Observations = .N,
+              BaselineLoss = mean(get(base_column)),
+              AlternativeLoss = mean(get(alt_column)),
+              MeanImprovement = mean(get(diff_column))
+            ),
+            by = .(Comparison, Framework, Scheme, PairID, Pair, PH)
+          ]
+        }
+      )
+    )
+
+    # Weight each series by its number of eligible observations.
+    overall <- model_results[,
+      .(
+        ComparedModels = .N,
+        Observations = sum(Observations),
+        BaselineLoss = weighted.mean(BaselineLoss, Observations),
+        AlternativeLoss = weighted.mean(AlternativeLoss, Observations),
+        MeanImprovement = weighted.mean(MeanImprovement, Observations),
+        MedianModelImprovement = median(MeanImprovement),
+        ImprovedModels = count_improvements(MeanImprovement),
+        DeterioratedModels = sum(MeanImprovement < -settings$ImprovementTolerance),
+        TiedModels = sum(abs(MeanImprovement) <= settings$ImprovementTolerance)
+      ),
+      by = .(Comparison, Framework, Scheme, Metric)
+    ]
+    overall[, RelativeImprovement := 100 * safe_ratio(MeanImprovement, BaselineLoss)]
+
+    market <- model_results[,
+      .(
+        ComparedModels = .N,
+        Observations = sum(Observations),
+        BaselineLoss = weighted.mean(BaselineLoss, Observations),
+        AlternativeLoss = weighted.mean(AlternativeLoss, Observations),
+        MeanImprovement = weighted.mean(MeanImprovement, Observations),
+        ImprovedModels = count_improvements(MeanImprovement)
+      ),
+      by = .(Comparison, Framework, Scheme, Pair, Metric)
+    ]
+    market[, RelativeImprovement := 100 * safe_ratio(MeanImprovement, BaselineLoss)]
+
+    daily_columns <- c(
+      "Comparison",
+      "Framework",
+      "Scheme",
+      "PairID",
+      "Pair",
+      "PH",
+      "Date",
+      paste0(loss_metrics, "Improvement")
+    )
+    list(
+      Overall = overall,
+      Market = market,
+      ModelResults = model_results,
+      Daily = a[, ..daily_columns]
+    )
+  }
+
+################################################################################
+# 10.3 Direct, Bivariate and Six-Market Comparisons
+################################################################################
+
+  adaptive_specs <- list(
+    list(
+      Baseline = "DirectBICFixed",
+      Alternative = "DirectBICAdaptive",
+      Label = "DirectAdaptive_vs_Fixed"
+    ),
+    list(
+      Baseline = "IndirectBivariateBICFixed",
+      Alternative = "IndirectBivariateBICAdaptive",
+      Label = "BivariateAdaptive_vs_Fixed"
+    ),
+    list(
+      Baseline = "IndirectMultivariateBICFixed",
+      Alternative = "IndirectMultivariateBICAdaptive",
+      Label = "MultivariateAdaptive_vs_Fixed"
+    )
+  )
+
+  adaptive_results <- list()
+
+  for (i in seq_along(adaptive_specs)) {
+    spec <- adaptive_specs[[i]]
+    baseline_name <- spec$Baseline
+    alternative_name <- spec$Alternative
+    a <- matched_losses(
+      baseline = eligible[Benchmark == baseline_name],
+      alternative = eligible[Benchmark == alternative_name],
+      comparison_label = spec$Label,
+      framework_label = "BIC",
+      scheme_label = "Adaptive_vs_Fixed"
+    )
+    adaptive_results[[spec$Label]] <- summarize_matched_losses(a)
+    cat(sprintf("[%d/%d] %s | Completed\n", i, length(adaptive_specs), spec$Label))
+  }
+
+  adaptive_overall <- rbindlist(lapply(adaptive_results, function(x) x$Overall))
+  adaptive_market <- rbindlist(lapply(adaptive_results, function(x) x$Market))
+  adaptive_pair_hour <- rbindlist(
+    lapply(adaptive_results, function(x) x$ModelResults)
+  )
+  adaptive_daily <- rbindlist(lapply(adaptive_results, function(x) x$Daily))
+  write_table(adaptive_overall, "33_AdaptiveFixedForecastComparison")
+  write_table(adaptive_market, "34_MarketAdaptiveFixedComparison")
+  write_table(adaptive_pair_hour, "35_PairHourAdaptiveFixedComparison")
+
+  cat("\nWEEKLY VERSUS FIXED FORECAST PERFORMANCE\n")
+
+  print(
+    adaptive_overall[
+      Metric %in% c("SquaredError", "CRPS", "QLoss01", "QLoss95", "QLoss99")
+    ],
+    digits = 7
+  )
+
+  rm(adaptive_results, a)
+  invisible(gc())
+
+
+################################################################################
+# 11. SENSITIVITY TO MARGINAL MODEL SELECTION
+################################################################################
+
+################################################################################
+# 11.1 Forecasts by Selection Rule
+################################################################################
+
+  get_route_forecasts <- function(
+      framework_name,
+      scheme_name,
+      dimension_value,
+      route_name
+  ) {
+    ids <- get_route_ids(framework_name, scheme_name, dimension_value, route_name)
+    a <- forecasts[ForecastID %in% ids]
+    stopifnot(
+      nrow(a) == 37200L,
+      uniqueN(a$PairID) == 120L,
+      !anyDuplicated(a[, .(PairID, Date)])
+    )
+    a
+  }
+
+################################################################################
+# 11.2 BIC and AIC Comparisons
+################################################################################
+
+  # Changing the marginal criterion can also change the selected copula.
+  marginal_sensitivity_results <- list()
+  marginal_counter <- 0L
+
+  for (scheme_name in c("Fixed", "Adaptive")) {
+    for (dimension_value in c(2L, 6L)) {
+      for (route_name in c("FinalBIC", "Gaussian", "StudentT", "Independence")) {
+        marginal_counter <- marginal_counter + 1L
+        bic <- get_route_forecasts("BIC", scheme_name, dimension_value, route_name)
+        aic <- get_route_forecasts("AIC", scheme_name, dimension_value, route_name)
+        comparison_name <- paste0(
+          if (dimension_value == 2L) {
+            "Bivariate"
+          } else {
+            "Multivariate"
+          },
+          "_",
+          route_name,
+          "_AIC_vs_BIC"
+        )
+        a <- matched_losses(
+          baseline = bic,
+          alternative = aic,
+          comparison_label = comparison_name,
+          framework_label = "AIC_vs_BIC",
+          scheme_label = scheme_name
+        )
+        marginal_sensitivity_results[[
+          marginal_counter
+        ]] <- summarize_matched_losses(a)
+        cat(
+          sprintf(
+            "[%02d/16] %s | %s | Completed\n",
+            marginal_counter,
+            comparison_name,
+            scheme_name
+          )
+        )
+        flush.console()
+        rm(bic, aic, a)
+      }
+    }
+  }
+
+  marginal_sensitivity_overall <- rbindlist(
+    lapply(marginal_sensitivity_results, function(x) x$Overall)
+  )
+  marginal_sensitivity_market <- rbindlist(
+    lapply(marginal_sensitivity_results, function(x) x$Market)
+  )
+  marginal_sensitivity_pair_hour <- rbindlist(
+    lapply(marginal_sensitivity_results, function(x) x$ModelResults)
+  )
+  marginal_sensitivity_daily <- rbindlist(
+    lapply(marginal_sensitivity_results, function(x) x$Daily)
+  )
+  stopifnot(
+    marginal_counter == 16L,
+    nrow(marginal_sensitivity_overall) == 16L * length(loss_metrics),
+    nrow(marginal_sensitivity_daily) == 16L * 37190L
+  )
+  write_table(marginal_sensitivity_overall, "36_BICAICForecastSensitivity")
+  write_table(marginal_sensitivity_market, "37_MarketBICAICSensitivity")
+  write_table(marginal_sensitivity_pair_hour, "38_PairHourBICAICSensitivity")
+
+  rm(marginal_sensitivity_results)
+  invisible(gc())
+
+  announce("BIC versus AIC sensitivity: COMPLETED")
+
+
+################################################################################
+# 12. DEPENDENCE MODEL COMPARISONS
+################################################################################
+
+################################################################################
+# 12.1 Copula Selection Rules
+################################################################################
+
+  # Several selection rules can refer to the same predictive distribution.
+  route_definitions <- unique(route_map[, .(Framework, Scheme, Dimension, Route)])
+  setorder(route_definitions, Framework, Scheme, Dimension, Route)
+  route_definitions[,
+    EvaluationID := paste(Framework, Scheme, Dimension, Route, sep = "__")
+  ]
+  stopifnot(!anyDuplicated(route_definitions$EvaluationID))
+  write_table(route_definitions, "39_DependenceEvaluationRoutes")
+
+################################################################################
+# 12.2 Forecast Accuracy by Selection Rule
+################################################################################
+
+  route_score_list <- list()
+  route_market_list <- list()
+  route_pair_hour_list <- list()
+  route_daily_list <- list()
+
+  for (i in seq_len(nrow(route_definitions))) {
+    def <- route_definitions[i]
+    a <- get_route_forecasts(
+      framework_name = def$Framework,
+      scheme_name = def$Scheme,
+      dimension_value = def$Dimension,
+      route_name = def$Route
+    )
+    a <- a[BacktestEligible == 1]
+    stopifnot(nrow(a) == 37190L)
+    a <- add_distribution_scores(a)
+    a[, QLIKE := NA_real_]
+    a[
+      PredictiveVariance > 0,
+      QLIKE := log(PredictiveVariance) + SquaredError / PredictiveVariance
+    ]
+    meta <- def[, .(Framework, Scheme, Dimension, Route, EvaluationID)]
+    route_score_list[[i]] <- cbind(
+      meta,
+      a[,
+        c(
+          list(
+            Observations = .N,
+            RMSE = sqrt(mean(SquaredError)),
+            MAE = mean(AbsoluteError),
+            MeanForecastError = mean(ForecastError),
+            Coverage95 = mean(Covered95),
+            MeanIntervalWidth95 = mean(IntervalWidth95),
+            MeanQLIKE = safe_mean(QLIKE),
+            ValidQLIKEObservations = sum(is.finite(QLIKE)),
+            MarginalFallbackObservations = sum(AnyMarginalFallback == 1)
+          ),
+          lapply(.SD, mean)
+        ),
+        .SDcols = distribution_metrics
+      ]
+    )
+    market_result <- a[,
+      c(
+        list(
+          Observations = .N,
+          RMSE = sqrt(mean(SquaredError)),
+          MAE = mean(AbsoluteError),
+          Coverage95 = mean(Covered95),
+          MeanQLIKE = safe_mean(QLIKE)
+        ),
+        lapply(.SD, mean)
+      ),
+      by = Pair,
+      .SDcols = distribution_metrics
+    ]
+    market_result[, EvaluationID := def$EvaluationID]
+    route_market_list[[i]] <- market_result
+    pair_hour_result <- a[,
+      c(
+        list(
+          Observations = .N,
+          RMSE = sqrt(mean(SquaredError)),
+          MAE = mean(AbsoluteError),
+          Coverage95 = mean(Covered95),
+          MeanQLIKE = safe_mean(QLIKE)
+        ),
+        lapply(.SD, mean)
+      ),
+      by = .(PairID, Pair, PH),
+      .SDcols = distribution_metrics
+    ]
+    pair_hour_result[, EvaluationID := def$EvaluationID]
+    route_pair_hour_list[[i]] <- pair_hour_result
+    daily_result <- a[,
+      c(list(EligibleObservations = .N), lapply(.SD, sum)),
+      by = Date,
+      .SDcols = loss_metrics
+    ]
+    daily_result[, EvaluationID := def$EvaluationID]
+    route_daily_list[[i]] <- daily_result
+    cat(
+      sprintf(
+        "[%02d/%02d] %s | CRPS %.5f | Completed\n",
+        i,
+        nrow(route_definitions),
+        def$EvaluationID,
+        route_score_list[[i]]$CRPS
+      )
+    )
+    flush.console()
+    rm(a)
+  }
+
+  route_evaluation <- rbindlist(route_score_list)
+  route_market_evaluation <- rbindlist(route_market_list)
+  route_pair_hour_evaluation <- rbindlist(route_pair_hour_list)
+  route_daily_losses <- rbindlist(route_daily_list)
+
+  route_evaluation[,
+    DescriptiveCRPSRank := frank(CRPS, ties.method = "min"),
+    by = .(Framework, Scheme, Dimension)
+  ]
+
+  stopifnot(
+    nrow(route_evaluation) == nrow(route_definitions),
+    nrow(route_pair_hour_evaluation) == 120L * nrow(route_definitions),
+    nrow(route_daily_losses) == 310L * nrow(route_definitions),
+    all(route_evaluation$Observations == 37190L)
+  )
+  write_table(route_evaluation, "40_CompleteDependenceRouteEvaluation")
+  write_table(route_market_evaluation, "41_MarketDependenceRouteEvaluation")
+  write_table(route_pair_hour_evaluation, "42_PairHourDependenceRouteEvaluation")
+  write_table(
+    route_evaluation[DescriptiveCRPSRank == 1L],
+    "43_DescriptiveBestDependenceRoutes"
+  )
+
+  rm(route_score_list, route_market_list, route_pair_hour_list, route_daily_list)
+  invisible(gc())
+
+  announce("Complete dependence route evaluation: PASSED")
+
+################################################################################
+# 12.3 Supplementary Comparisons from Script 12
+################################################################################
+
+  stopifnot(
+    nrow(dependence_comparison_summary) == 320L,
+    nrow(dependence_model_comparison) == 38400L
+  )
+  write_table(
+    dependence_comparison_summary,
+    "44_MatchedDependenceSpecificationComparison"
+  )
+  write_table(primary_gas_comparison$Summary, "45_PrimaryGASForecastComparison")
+  write_table(gas_recovery_sensitivity, "46_GASRecoveryForecastSensitivity")
+
+  if (!is.null(same_family_comparison)) {
+    write_table(same_family_comparison$Summary, "47_SameFamilyGASForecastComparison")
+  }
+
+
+################################################################################
+# 13. HISTORICAL SPREAD THRESHOLDS
+################################################################################
+
+################################################################################
+# 13.1 Hourly Spreads in the Estimation Sample
+################################################################################
+
+  spreads <- as.data.table(readRDS(source_paths[["Spreads"]]))
+
+  stopifnot(
+    all(
+      c(
+        "Date",
+        "Pair",
+        "PH",
+        "Spread",
+        "DSTAdjusted",
+        "BacktestEligible"
+      ) %in% names(spreads)
+    )
+  )
+  spreads[, Date := as.Date(Date)]
+  spreads[, PH := normalize_ph(PH)]
+  spreads[, PairID := sprintf("%s_PH%02d", sub("-DE$", "_DE", Pair), PH)]
+  spreads[, BacktestEligible := as.logical(BacktestEligible) & !as.logical(DSTAdjusted)]
+
+  stopifnot(
+    !anyDuplicated(spreads[, .(PairID, Date)]),
+    uniqueN(spreads$PairID) == 120L
+  )
+  historical_spreads <- spreads[Date %in% estimation_dates & BacktestEligible == 1]
+  stopifnot(
+    nrow(historical_spreads) == 87700L,
+    all(is.finite(historical_spreads$Spread))
+  )
+
+################################################################################
+# 13.2 Quantiles of Absolute Spreads
+################################################################################
+
+  # Estimate the 90th and 95th percentiles of absolute spreads in 2024-2025.
+  # Calculate a separate 95th percentile after removing zero spreads.
+  historical_thresholds <- historical_spreads[,
+    .(
+      InSampleObservations = .N,
+      InSampleConvergenceFrequency = mean(abs(Spread) <= settings$ZeroTolerance),
+      HistoricalAbsoluteQ90 = unname(quantile(abs(Spread), probs = 0.90, type = 1)),
+      HistoricalAbsoluteQ95 = unname(quantile(abs(Spread), probs = 0.95, type = 1)),
+      HistoricalNonzeroAbsoluteQ95 = {
+        x <- abs(Spread[abs(Spread) > settings$ZeroTolerance])
+        if (length(x)) {
+          unname(quantile(x, probs = 0.95, type = 1))
+        } else {
+          NA_real_
+        }
+      }
+    ),
+    by = .(PairID)
+  ]
+
+  stopifnot(
+    nrow(historical_thresholds) == 120L,
+    all(
+      historical_thresholds$HistoricalAbsoluteQ95 >=
+        historical_thresholds$HistoricalAbsoluteQ90
+    )
+  )
+  write_table(historical_thresholds, "48_InSampleDivergenceThresholds")
+
+################################################################################
+# 13.3 Verification of Out-of-Sample Spreads
+################################################################################
+
+  realized_oos <- spreads[
+    Date %in% forecast_dates,
+    .(PairID, Date, ObservedSpread = Spread, ObservedEligible = BacktestEligible)
+  ]
+
+  stopifnot(
+    nrow(realized_oos) == 37200L,
+    !anyDuplicated(realized_oos[, .(PairID, Date)])
+  )
+  realized_oos <- realized_oos[ObservedEligible == 1]
+
+  outcome_validation <- merge(
+    eligible[Benchmark == settings$MainBenchmark, .(PairID, Date, RealizedSpread)],
+    realized_oos,
+    by = c("PairID", "Date")
+  )
+
+  stopifnot(
+    nrow(outcome_validation) == 37190L,
+    max(
+      abs(outcome_validation$ObservedSpread - outcome_validation$RealizedSpread)
+    ) <= settings$Tolerance
+  )
+
+
+################################################################################
+# 14. FORECAST ACCURACY BY MARKET CONDITION
+################################################################################
+
+################################################################################
+# 14.1 Lagged and Realised Spreads
+################################################################################
+
+  # Classify each hour using its spread two days earlier. The realised
+  # classification uses the delivery day's spread and is descriptive.
+  setorder(spreads, PairID, Date)
+  spreads[, LaggedInformationDate := shift(Date, n = 2L), by = PairID]
+  spreads[, LaggedSpread := shift(Spread, n = 2L), by = PairID]
+  spreads[, LaggedObservationEligible := shift(BacktestEligible, n = 2L), by = PairID]
+  lagged_conditions <- spreads[
+    Date %in% forecast_dates,
+    .(PairID, Date, LaggedInformationDate, LaggedSpread, LaggedObservationEligible)
+  ]
+  stopifnot(
+    nrow(lagged_conditions) == 37200L,
+    all(lagged_conditions$LaggedInformationDate == lagged_conditions$Date - 2L)
+  )
+
+  condition_data <- merge(
+    eligible,
+    historical_thresholds,
+    by = "PairID",
+    all.x = TRUE,
+    sort = FALSE
+  )
+
+  condition_data <- merge(
+    condition_data,
+    lagged_conditions,
+    by = c("PairID", "Date"),
+    all.x = TRUE,
+    sort = FALSE
+  )
+
+  stopifnot(
+    nrow(condition_data) == nrow(eligible),
+    !anyNA(condition_data$HistoricalAbsoluteQ95)
+  )
+  condition_data[, RealizedConvergence := abs(RealizedSpread) <= settings$ZeroTolerance]
+
+  condition_data[,
+    RealizedCondition := fcase(
+      RealizedConvergence == TRUE,
+      "Convergence",
+      abs(RealizedSpread) > HistoricalAbsoluteQ95,
+      "ExtremeDivergence",
+      abs(RealizedSpread) > HistoricalAbsoluteQ90,
+      "HighDivergence",
+      default = "OtherNonzero"
+    )
+  ]
+
+  condition_data[,
+    LaggedCondition := fcase(
+      is.na(LaggedObservationEligible) |
+        LaggedObservationEligible != 1 | !is.finite(LaggedSpread),
+      "Unavailable",
+      abs(LaggedSpread) <= settings$ZeroTolerance,
+      "Convergence",
+      abs(LaggedSpread) > HistoricalAbsoluteQ95,
+      "ExtremeDivergence",
+      abs(LaggedSpread) > HistoricalAbsoluteQ90,
+      "HighDivergence",
+      default = "OtherNonzero"
+    )
+  ]
+
+  condition_data[,
+    AbsoluteSpreadCategory := cut(
+      abs(RealizedSpread),
+      breaks = c(
+        -Inf,
+        settings$ZeroTolerance,
+        settings$AbsoluteDivergenceThresholds,
+        Inf
+      ),
+      labels = c("Zero", "0-10", "10-25", "25-50", "50-100", "Above100"),
+      right = TRUE
+    )
+  ]
+
+  condition_audit <- condition_data[,
+    .(
+      Observations = .N,
+      RealizedConvergences = sum(RealizedConvergence),
+      RealizedExtremeDivergences = sum(RealizedCondition == "ExtremeDivergence"),
+      LaggedExtremeDivergences = sum(LaggedCondition == "ExtremeDivergence"),
+      UnavailableLaggedConditions = sum(LaggedCondition == "Unavailable")
+    ),
+    by = Benchmark
+  ]
+
+  stopifnot(
+    uniqueN(condition_audit$RealizedConvergences) == 1L,
+    uniqueN(condition_audit$RealizedExtremeDivergences) == 1L,
+    uniqueN(condition_audit$LaggedExtremeDivergences) == 1L
+  )
+  write_table(condition_audit, "49_MarketConditionClassificationAudit")
+
+################################################################################
+# 14.2 Scores by Market Condition
+################################################################################
+
+  conditional_evaluation <- function(a, groups) {
+    a[,
+      .(
+        Observations = .N,
+        MeanAbsoluteRealizedSpread = mean(abs(RealizedSpread)),
+        MeanRealizedSpread = mean(RealizedSpread),
+        MeanForecastError = mean(ForecastError),
+        MAE = mean(AbsoluteError),
+        RMSE = sqrt(mean(SquaredError)),
+        CRPS = mean(CRPS),
+        QLoss01 = mean(QLoss01),
+        QLoss05 = mean(QLoss05),
+        QLoss95 = mean(QLoss95),
+        QLoss99 = mean(QLoss99),
+        IntervalScore95 = mean(IntervalScore95),
+        IntervalScore98 = mean(IntervalScore98),
+        Coverage95 = mean(Covered95),
+        MeanIntervalWidth95 = mean(IntervalWidth95)
+      ),
+      by = groups
+    ]
+  }
+
+################################################################################
+# 14.3 Realised Convergence and Divergence
+################################################################################
+
+  realized_condition_summary <-
+    conditional_evaluation(condition_data, c("Benchmark", "RealizedCondition"))
+
+  realized_condition_market <-
+    conditional_evaluation(
+      condition_data,
+      c("Benchmark", "Pair", "RealizedCondition")
+    )
+  realized_condition_summary[, ExPostConditioning := TRUE]
+  realized_condition_market[, ExPostConditioning := TRUE]
+  write_table(realized_condition_summary, "50_ExPostRealizedMarketConditionEvaluation")
+  write_table(realized_condition_market, "51_ExPostMarketSpecificConditionEvaluation")
+
+  cat("\nEX-POST FORECAST PERFORMANCE DURING EXTREME DIVERGENCE\n")
+  print(
+    realized_condition_summary[RealizedCondition == "ExtremeDivergence"],
+    digits = 7
+  )
+
+################################################################################
+# 14.4 Conditions Known at the Forecast Origin
+################################################################################
+
+  lagged_condition_summary <-
+    conditional_evaluation(
+      condition_data[LaggedCondition != "Unavailable"],
+      c("Benchmark", "LaggedCondition")
+    )
+
+  lagged_condition_market <-
+    conditional_evaluation(
+      condition_data[LaggedCondition != "Unavailable"],
+      c("Benchmark", "Pair", "LaggedCondition")
+    )
+
+  lagged_condition_summary[, InformationLagDays := 2L]
+  lagged_condition_market[, InformationLagDays := 2L]
+  write_table(lagged_condition_summary, "52_PredeterminedMarketConditionEvaluation")
+  write_table(lagged_condition_market, "53_PredeterminedMarketSpecificEvaluation")
+
+  cat("\nFORECAST PERFORMANCE FOLLOWING HISTORICALLY LARGE SPREADS\n")
+  print(lagged_condition_summary[LaggedCondition == "ExtremeDivergence"], digits = 7)
+
+################################################################################
+# 14.5 Absolute Spread Size
+################################################################################
+
+  spread_magnitude_summary <-
+    conditional_evaluation(condition_data, c("Benchmark", "AbsoluteSpreadCategory"))
+
+  spread_magnitude_market <-
+    conditional_evaluation(
+      condition_data,
+      c("Benchmark", "Pair", "AbsoluteSpreadCategory")
+    )
+  spread_magnitude_summary[, ExPostConditioning := TRUE]
+  spread_magnitude_market[, ExPostConditioning := TRUE]
+  write_table(spread_magnitude_summary, "54_ExPostSpreadMagnitudeForecastEvaluation")
+  write_table(spread_magnitude_market, "55_ExPostMarketSpreadMagnitudeEvaluation")
+
+  announce("Conditional market performance analysis: COMPLETED")
+
+################################################################################
+# 14.6 Direction of Price Divergence
+################################################################################
+
+  condition_data[,
+    SpreadDirection := fcase(
+      abs(RealizedSpread) <= settings$ZeroTolerance,
+      "Convergence",
+      RealizedSpread > settings$ZeroTolerance,
+      "PositiveSpread",
+      default = "NegativeSpread"
+    )
+  ]
+
+  spread_direction_summary <-
+    conditional_evaluation(condition_data, c("Benchmark", "SpreadDirection"))
+
+  extreme_direction_summary <-
+    conditional_evaluation(
+      condition_data[RealizedCondition == "ExtremeDivergence"],
+      c("Benchmark", "SpreadDirection")
+    )
+
+  write_table(spread_direction_summary, "56_ExPostSpreadDirectionEvaluation")
+  write_table(extreme_direction_summary, "57_ExPostExtremeSpreadDirectionEvaluation")
+
+
+################################################################################
+# 15. MODEL RANKINGS BY MARKET PAIR AND DELIVERY HOUR
+################################################################################
+
+################################################################################
+# 15.1 Rankings by Market Pair
+################################################################################
+
+  # Rankings describe forecast performance. Model selection remains fixed.
+  market_rankings <- merge(
+    point_market[, .(Benchmark, Pair, Observations, RMSE, MAE)],
+    distribution_market[,
+      .(Benchmark, Pair, CRPS, QLoss01, QLoss95, QLoss99, IntervalScore95)
+    ],
+    by = c("Benchmark", "Pair")
+  )
+
+  market_rankings[, RMSERank := frank(RMSE, ties.method = "min"), by = Pair]
+  market_rankings[, CRPSRank := frank(CRPS, ties.method = "min"), by = Pair]
+  market_rankings[, Upper99Rank := frank(QLoss99, ties.method = "min"), by = Pair]
+
+################################################################################
+# 15.2 Rankings by Market Pair and Hour
+################################################################################
+
+  pair_hour_rankings <- merge(
+    point_pair_hour[, .(Benchmark, PairID, Pair, PH, Observations, RMSE, MAE)],
+    distribution_pair_hour[,
+      .(Benchmark, PairID, CRPS, QLoss01, QLoss05, QLoss95, QLoss99, IntervalScore95)
+    ],
+    by = c("Benchmark", "PairID")
+  )
+
+  ranking_metrics <- c(
+    "RMSE",
+    "MAE",
+    "CRPS",
+    "QLoss01",
+    "QLoss05",
+    "QLoss95",
+    "QLoss99",
+    "IntervalScore95"
+  )
+
+  ranking_long <- melt(
+    pair_hour_rankings,
+    id.vars = c("Benchmark", "PairID", "Pair", "PH", "Observations"),
+    measure.vars = ranking_metrics,
+    variable.name = "Metric",
+    value.name = "Loss",
+    variable.factor = FALSE
+  )
+
+  ranking_long[, Rank := frank(Loss, ties.method = "min"), by = .(PairID, Metric)]
+
+################################################################################
+# 15.3 Tied Ranks and Fractional Wins
+################################################################################
+
+  # Divide one win equally among the models tied for first place.
+  ranking_long[, WorstInGroup := Loss == max(Loss), by = .(PairID, Metric)]
+  ranking_long[, NumberOfWinners := sum(Rank == 1L), by = .(PairID, Metric)]
+  ranking_long[, FractionalWin := as.numeric(Rank == 1L) / NumberOfWinners]
+
+  ranking_summary <- ranking_long[,
+    .(
+      ComparedPairHours = .N,
+      MeanRank = mean(Rank),
+      MedianRank = median(Rank),
+      BestRankCount = sum(Rank == 1L),
+      FractionalWins = sum(FractionalWin),
+      WorstRankCount = sum(WorstInGroup)
+    ),
+    by = .(Benchmark, Metric)
+  ]
+
+  ranking_win_audit <- ranking_summary[,
+    .(TotalFractionalWins = sum(FractionalWins)),
+    by = Metric
+  ]
+  stopifnot(
+    all(abs(ranking_win_audit$TotalFractionalWins - 120) <= settings$Tolerance)
+  )
+  write_table(market_rankings, "58_MarketForecastRankings")
+  write_table(pair_hour_rankings, "59_PairHourForecastEvaluation")
+  write_table(ranking_long, "60_PairHourForecastRankings")
+  write_table(ranking_summary, "61_ForecastRankingSummary")
+
+  cat("\nPAIR-HOUR CRPS RANKINGS\n")
+  print(ranking_summary[Metric == "CRPS"][order(MeanRank)], digits = 6)
+
+
+################################################################################
+# 16. FORECAST ACCURACY OVER TIME
+################################################################################
+
+  eligible[, ForecastMonth := format(Date, "%Y-%m")]
+
+################################################################################
+# 16.1 Monthly Scores
+################################################################################
+
+  monthly_evaluation <- eligible[,
+    .(
+      Observations = .N,
+      MeanForecastError = mean(ForecastError),
+      MAE = mean(AbsoluteError),
+      RMSE = sqrt(mean(SquaredError)),
+      CRPS = mean(CRPS),
+      MeanQLIKE = safe_mean(QLIKE),
+      QLoss01 = mean(QLoss01),
+      QLoss95 = mean(QLoss95),
+      QLoss99 = mean(QLoss99),
+      IntervalScore95 = mean(IntervalScore95),
+      Coverage95 = mean(Covered95),
+      MeanIntervalWidth95 = mean(IntervalWidth95)
+    ),
+    by = .(Benchmark, ForecastMonth)
+  ]
+
+  monthly_market_evaluation <- eligible[,
+    .(
+      Observations = .N,
+      MAE = mean(AbsoluteError),
+      RMSE = sqrt(mean(SquaredError)),
+      CRPS = mean(CRPS),
+      QLoss99 = mean(QLoss99),
+      IntervalScore95 = mean(IntervalScore95),
+      Coverage95 = mean(Covered95)
+    ),
+    by = .(Benchmark, Pair, ForecastMonth)
+  ]
+
+  monthly_evaluation[,
+    DescriptiveCRPSRank := frank(CRPS, ties.method = "min"),
+    by = ForecastMonth
+  ]
+  stopifnot(
+    uniqueN(monthly_evaluation$ForecastMonth) == 11L,
+    nrow(monthly_evaluation) == 88L
+  )
+  write_table(monthly_evaluation, "62_MonthlyForecastEvaluation")
+  write_table(monthly_market_evaluation, "63_MonthlyMarketForecastEvaluation")
+  write_table(
+    monthly_evaluation[DescriptiveCRPSRank == 1L],
+    "64_MonthlyDescriptiveBestForecasts"
+  )
+
+################################################################################
+# 16.2 Monthly Gains from Weekly Estimation
+################################################################################
+
+  monthly_adaptive <- copy(adaptive_daily)
+  monthly_adaptive[, ForecastMonth := format(Date, "%Y-%m")]
+
+  monthly_adaptive_summary <- monthly_adaptive[,
+    .(
+      Observations = .N,
+      MeanSquaredErrorImprovement = mean(SquaredErrorImprovement),
+      MeanAbsoluteErrorImprovement = mean(AbsoluteErrorImprovement),
+      MeanCRPSImprovement = mean(CRPSImprovement),
+      MeanUpper99Improvement = mean(QLoss99Improvement),
+      MeanIntervalScore95Improvement = mean(IntervalScore95Improvement)
+    ),
+    by = .(Comparison, ForecastMonth)
+  ]
+
+  write_table(monthly_adaptive_summary, "65_MonthlyAdaptiveForecastImprovements")
+
+  rm(monthly_adaptive)
+
+################################################################################
+# 16.3 Forecasts Using Earlier Coefficients
+################################################################################
+
+  # Refits can fail more often in difficult periods. These comparisons cannot
+  # isolate the effect of using earlier coefficients.
+  fallback_ids <- route_map[
+    Framework == "BIC" & Scheme == "Adaptive" & Route == "FinalBIC",
+    unique(ForecastID)
+  ]
+  fallback_records <- forecasts[ForecastID %in% fallback_ids & BacktestEligible == 1]
+
+  fallback_summary <- fallback_records[,
+    .(
+      Observations = .N,
+      MAE = mean(AbsoluteError),
+      RMSE = sqrt(mean(SquaredError)),
+      CRPS = mean(CRPS),
+      Coverage95 = mean(Covered95)
+    ),
+    by = .(Dimension, AnyMarginalFallback)
+  ]
+
+  write_table(fallback_summary, "66_AdaptiveMarginalFallbackSensitivity")
+
+################################################################################
+# 16.4 Scores by Weekly Refit Block
+################################################################################
+
+  # Weight each block by its eligible observations when reconstructing
+  # overall scores. Block 45 contains only two delivery dates.
+  weekly_evaluation <- eligible[,
+    .(
+      ForecastDays = uniqueN(Date),
+      Observations = .N,
+      MeanForecastError = mean(ForecastError),
+      MAE = mean(AbsoluteError),
+      RMSE = sqrt(mean(SquaredError)),
+      CRPS = mean(CRPS),
+      QLoss01 = mean(QLoss01),
+      QLoss05 = mean(QLoss05),
+      QLoss95 = mean(QLoss95),
+      QLoss99 = mean(QLoss99),
+      IntervalScore95 = mean(IntervalScore95),
+      Coverage95 = mean(Covered95),
+      MeanIntervalWidth95 = mean(IntervalWidth95)
+    ),
+    by = .(Benchmark, Block, Week)
+  ]
+
+  setorder(weekly_evaluation, Benchmark, Block)
+  weekly_reconstruction <- weekly_evaluation[,
+    .(
+      Observations = sum(Observations),
+      WeightedCRPS = weighted.mean(CRPS, Observations),
+      WeightedRMSE = sqrt(weighted.mean(RMSE^2, Observations))
+    ),
+    by = Benchmark
+  ]
+  weekly_reconstruction <- merge(
+    weekly_reconstruction,
+    reconstructed_scores,
+    by = "Benchmark"
+  )
+  stopifnot(
+    nrow(weekly_evaluation) == 8L * 45L,
+    all(weekly_evaluation$ForecastDays ==
+          weekly_schedule$ForecastObservations[weekly_evaluation$Block]),
+    nrow(weekly_reconstruction) == 8L,
+    all(weekly_reconstruction$Observations == settings$ExpectedEligibleObservations),
+    max(abs(weekly_reconstruction$WeightedCRPS - weekly_reconstruction$CRPS)) <=
+      settings$Tolerance,
+    max(abs(weekly_reconstruction$WeightedRMSE - weekly_reconstruction$RMSE)) <=
+      settings$Tolerance
+  )
+
+  weekly_comparisons <- rbindlist(lapply(adaptive_specs, function(spec) {
+    fixed <- weekly_evaluation[Benchmark == spec$Baseline]
+    weekly <- weekly_evaluation[Benchmark == spec$Alternative]
+    stopifnot(
+      identical(fixed$Block, weekly$Block),
+      identical(fixed$Observations, weekly$Observations),
+      all(weekly$Block == seq_len(nrow(weekly_schedule)))
+    )
+    data.table(
+      Comparison = spec$Label,
+      Block = weekly$Block,
+      Week = weekly$Week,
+      ForecastDays = weekly$ForecastDays,
+      Observations = weekly$Observations,
+      FixedCRPS = fixed$CRPS,
+      WeeklyCRPS = weekly$CRPS,
+      MeanCRPSImprovement = fixed$CRPS - weekly$CRPS,
+      CRPSImprovementPct = 100 * safe_ratio(fixed$CRPS - weekly$CRPS, fixed$CRPS),
+      RMSEImprovement = fixed$RMSE - weekly$RMSE,
+      MAEImprovement = fixed$MAE - weekly$MAE,
+      IntervalScore95Improvement = fixed$IntervalScore95 - weekly$IntervalScore95
+    )
+  }))
+
+  weekly_summary <- weekly_comparisons[,
+    .(
+      Blocks = .N,
+      CRPSWins = count_improvements(MeanCRPSImprovement),
+      CRPSLosses = count_improvements(-MeanCRPSImprovement),
+      CRPSTies = sum(abs(MeanCRPSImprovement) <= settings$ImprovementTolerance),
+      FixedCRPS = weighted.mean(FixedCRPS, Observations),
+      WeeklyCRPS = weighted.mean(WeeklyCRPS, Observations),
+      CRPSImprovementPct = 100 * safe_ratio(
+        sum(MeanCRPSImprovement * Observations),
+        sum(FixedCRPS * Observations)
+      )
+    ),
+    by = Comparison
+  ]
+
+  reported <- adaptive_overall[Metric == "CRPS"]
+  stopifnot(
+    all(weekly_summary$Blocks == 45L),
+    all(weekly_summary$CRPSWins + weekly_summary$CRPSLosses + weekly_summary$CRPSTies == 45L),
+    max(abs(weekly_summary$CRPSImprovementPct -
+      reported$RelativeImprovement[match(weekly_summary$Comparison, reported$Comparison)])) <=
+        settings$Tolerance
+  )
+  write_table(weekly_evaluation, "65a_WeeklyBlockForecastEvaluation")
+  write_table(weekly_reconstruction, "65b_WeeklyScoreReconstruction")
+  write_table(weekly_comparisons, "65c_WeeklyVersusFixedByBlock")
+  write_table(weekly_summary, "65d_WeeklyVersusFixedSummary")
+
+################################################################################
+# 16.5 Frequency and Duration of Marginal Fallbacks
+################################################################################
+
+  # Count refits over the entire calendar, including daylight-saving dates.
+  longest_streak <- function(failed) {
+    runs <- rle(as.logical(failed))
+    max(c(0L, runs$lengths[runs$values]))
+  }
+  setorder(marginal_history, Framework, Zone, PH, Date)
+
+  marginal_refits <- marginal_history[,
+    .(
+      ScheduledRefits = uniqueN(Block),
+      FallbackBlocks = sum(Fallback[!duplicated(Block)]),
+      LongestFallbackRun = longest_streak(Fallback[!duplicated(Block)]),
+      FallbackDays = sum(Fallback),
+      OriginalFitDays = sum(OriginalFit),
+      MaximumAgeDays = max(AgeDays)
+    ),
+    by = .(Framework, Zone, PH, Distribution)
+  ]
+  setorder(marginal_refits, Framework, -FallbackBlocks, Zone, PH)
+
+  marginal_by_zone <- marginal_refits[,
+    .(
+      Models = .N,
+      ModelsWithFallback = sum(FallbackBlocks > 0),
+      ScheduledRefits = sum(ScheduledRefits),
+      FallbackBlocks = sum(FallbackBlocks),
+      FallbackRatePct = 100 * sum(FallbackBlocks) / sum(ScheduledRefits),
+      LongestFallbackRun = max(LongestFallbackRun),
+      FallbackDays = sum(FallbackDays),
+      OriginalFitDays = sum(OriginalFitDays),
+      MaximumAgeDays = max(MaximumAgeDays)
+    ),
+    by = .(Framework, Zone)
+  ]
+
+  stopifnot(
+    nrow(marginal_refits) == 288L,
+    all(marginal_refits$ScheduledRefits == 45L),
+    sum(marginal_refits$FallbackBlocks) == weekly_input_audit$FallbackBlocks[1L],
+    nrow(marginal_by_zone) == 12L
+  )
+  write_table(marginal_refits, "66a_MarginalRefitsByModel")
+  write_table(marginal_by_zone, "66b_MarginalRefitsByZone")
+
+################################################################################
+# 16.6 Matched BIC Forecasts with and without Fallbacks
+################################################################################
+
+  # A failed DE refit can affect all five pairs at the same hour. Compare
+  # flags for the two prices in each spread with a flag for all six zones.
+  direct_status <- direct_primary[Benchmark == "DirectBICAdaptive"]
+  setorder(direct_status, PairID, Date)
+  stopifnot(
+    nrow(direct_status) == settings$ExpectedBenchmarkObservations,
+    uniqueN(direct_status$PairID) == 120L
+  )
+
+  for (series in split(as.data.frame(direct_status), direct_status$PairID)) {
+    check_active_window(series)
+  }
+  direct_status <- direct_status[,
+    .(
+      PairID,
+      Date,
+      DirectFallback = as.logical(AdaptiveFallback),
+      DirectAgeDays = ParameterAgeDays,
+      BacktestEligible
+    )
+  ]
+  bic_history <- marginal_history[Framework == "BIC"]
+  bic_history[, AnySixFallback := any(Fallback), by = .(PH, Date)]
+  local_status <- bic_history[
+    Zone != reference_zone,
+    .(
+      PairID = sprintf("%s_DE_PH%02d", Zone, PH),
+      PH,
+      Date,
+      LocalFallback = Fallback,
+      LocalAgeDays = AgeDays,
+      AnySixFallback
+    )
+  ]
+  de_status <- bic_history[
+    Zone == reference_zone,
+    .(PH, Date, DEFallback = Fallback, DEAgeDays = AgeDays)
+  ]
+  exposure <- merge(local_status, de_status, by = c("PH", "Date"))
+  exposure <- merge(exposure, direct_status, by = c("PairID", "Date"))
+  exposure[, PairFallback := LocalFallback | DEFallback]
+  exposure[, MarginalStatus := fcase(
+    LocalFallback & DEFallback, "Both",
+    LocalFallback, "Local only",
+    DEFallback, "DE only",
+    default = "Neither"
+  )]
+  exposure <- exposure[BacktestEligible == 1]
+  exposure_check <- merge(
+    fallback_records[, .(PairID, Date, Dimension, AnyMarginalFallback)],
+    exposure[, .(PairID, Date, PairFallback)],
+    by = c("PairID", "Date")
+  )
+  stopifnot(
+    nrow(exposure) == settings$ExpectedEligibleObservations,
+    !anyDuplicated(exposure, by = c("PairID", "Date")),
+    nrow(exposure_check) == 2L * nrow(exposure),
+    all(exposure_check$PairFallback == exposure_check$AnyMarginalFallback),
+    all(!exposure$PairFallback | exposure$AnySixFallback)
+  )
+
+  fallback_counts <- exposure[,
+    .(
+      Observations = .N,
+      DirectFallbacks = sum(DirectFallback),
+      AnySixFallbacks = sum(AnySixFallback),
+      MaximumLocalAgeDays = max(LocalAgeDays),
+      MaximumDEAgeDays = max(DEAgeDays),
+      MaximumDirectAgeDays = max(DirectAgeDays)
+    ),
+    by = MarginalStatus
+  ]
+
+  # Use a common sample for all six forecasts within each subset. Subsets
+  # can overlap, and earlier fallbacks may still affect later GAS states.
+  panel <- dcast(
+    eligible[Architecture %in% c("Direct", "IndirectBivariate", "IndirectMultivariate")],
+    PairID + Date ~ Benchmark,
+    value.var = "CRPS"
+  )
+  panel <- merge(panel, exposure, by = c("PairID", "Date"))
+  stopifnot(nrow(panel) == settings$ExpectedEligibleObservations)
+  subsets <- list(
+    AllEligible = rep(TRUE, nrow(panel)),
+    NeitherMarginFailed = !panel$PairFallback,
+    EitherMarginFailed = panel$PairFallback,
+    LocalOnly = panel$LocalFallback & !panel$DEFallback,
+    DEOnly = !panel$LocalFallback & panel$DEFallback,
+    BothMarginsFailed = panel$LocalFallback & panel$DEFallback,
+    NoPairOrDirectFallback = !panel$PairFallback & !panel$DirectFallback,
+    NoSixMarketOrDirectFallback = !panel$AnySixFallback & !panel$DirectFallback,
+    DirectFallback = panel$DirectFallback
+  )
+
+  summarize_fallback <- function(x, label) {
+    direct <- safe_mean(x$DirectBICAdaptive)
+    biv <- safe_mean(x$IndirectBivariateBICAdaptive)
+    mv <- safe_mean(x$IndirectMultivariateBICAdaptive)
+    direct_fixed <- safe_mean(x$DirectBICFixed)
+    biv_fixed <- safe_mean(x$IndirectBivariateBICFixed)
+    mv_fixed <- safe_mean(x$IndirectMultivariateBICFixed)
+    data.frame(
+      Sample = label,
+      Observations = nrow(x),
+      DirectFixed = direct_fixed,
+      DirectWeekly = direct,
+      BivariateFixed = biv_fixed,
+      BivariateWeekly = biv,
+      MultivariateFixed = mv_fixed,
+      MultivariateWeekly = mv,
+      DirectGainPct = 100 * safe_ratio(direct_fixed - direct, direct_fixed),
+      BivariateGainPct = 100 * safe_ratio(biv_fixed - biv, biv_fixed),
+      MultivariateGainPct = 100 * safe_ratio(mv_fixed - mv, mv_fixed),
+      BivariateMinusDirectWeekly = biv - direct,
+      MultivariateMinusDirectWeekly = mv - direct
+    )
+  }
+
+  fallback_matched <- rbindlist(lapply(names(subsets), function(label) {
+    keep_rows <- subsets[[label]]
+    summarize_fallback(panel[keep_rows], label)
+  }))
+  stopifnot(
+    sum(fallback_counts$Observations) == settings$ExpectedEligibleObservations,
+    sum(fallback_matched$Observations[2:3]) == settings$ExpectedEligibleObservations
+  )
+  write_table(fallback_counts, "66c_BICFallbackExposure")
+  write_table(fallback_matched, "66d_MatchedCRPSByFallbackStatus")
+  write_table(exposure, "66e_BICFallbackByPairHourDate")
+
+  rm(
+    panel, marginal_history, bic_history, local_status, de_status,
+    direct_status, exposure_check, fallback_records, series, subsets
+  )
+  invisible(gc())
+
+  announce("Weekly and calendar-month evaluation completed.")
+
+
+################################################################################
+# 17. CUMULATIVE FORECAST PERFORMANCE
+################################################################################
+
+################################################################################
+# 17.1 Daily Benchmark Losses
+################################################################################
+
+  # Store the sum and observation count for each date. Script 16 can then
+  # give equal weight to dates or to individual observations.
+  benchmark_daily_losses <- eligible[,
+    c(list(EligibleObservations = .N), lapply(.SD, sum)),
+    by = .(Benchmark, Date),
+    .SDcols = loss_metrics
+  ]
+
+  stopifnot(
+    nrow(benchmark_daily_losses) == 8L * n_test,
+    !anyDuplicated(benchmark_daily_losses[, .(Benchmark, Date)])
+  )
+  daily_alignment <- benchmark_daily_losses[,
+    .(
+      Models = .N,
+      MinimumEligible = min(EligibleObservations),
+      MaximumEligible = max(EligibleObservations)
+    ),
+    by = Date
+  ]
+  stopifnot(
+    nrow(daily_alignment) == 310L,
+    all(daily_alignment$Models == 8L),
+    all(daily_alignment$MinimumEligible == daily_alignment$MaximumEligible)
+  )
+  write_table(benchmark_daily_losses, "67_DailyBenchmarkForecastLosses")
+
+################################################################################
+# 17.2 Cumulative Gains over the Reference Forecasts
+################################################################################
+
+  cumulative_list <- list()
+
+  for (reference_name in reference_names) {
+    ref <- benchmark_daily_losses[
+      Benchmark == reference_name,
+      c("Date", "EligibleObservations", loss_metrics),
+      with = FALSE
+    ]
+    setnames(
+      ref,
+      c("EligibleObservations", loss_metrics),
+      paste0("Reference", c("EligibleObservations", loss_metrics))
+    )
+    a <- merge(benchmark_daily_losses, ref, by = "Date", all.x = TRUE, sort = FALSE)
+    stopifnot(
+      nrow(a) == 2480L,
+      all(a$EligibleObservations == a$ReferenceEligibleObservations)
+    )
+    a[, ReferenceBenchmark := reference_name]
+    setorder(a, Benchmark, Date)
+    for (metric in loss_metrics) {
+      ref_column <- paste0("Reference", metric)
+      improvement_column <- paste0(metric, "Improvement")
+      average_column <- paste0(metric, "AverageImprovement")
+      cumulative_column <- paste0("Cumulative", metric, "Improvement")
+      a[, (improvement_column) := get(ref_column) - get(metric)]
+      a[, (average_column) := get(improvement_column) / EligibleObservations]
+      a[, (cumulative_column) := cumsum(get(improvement_column)), by = Benchmark]
+    }
+    cumulative_list[[reference_name]] <- a
+  }
+
+  cumulative_evaluation <- rbindlist(cumulative_list)
+  stopifnot(nrow(cumulative_evaluation) == 4960L)
+  write_table(cumulative_evaluation, "68_CumulativeForecastLossImprovements")
+
+################################################################################
+# 17.3 Reconciliation with Full-Sample Scores
+################################################################################
+
+  cumulative_validation <- cumulative_evaluation[,
+    .(
+      TotalSquaredErrorImprovement = sum(SquaredErrorImprovement),
+      TotalCRPSImprovement = sum(CRPSImprovement),
+      FinalCumulativeSquaredErrorImprovement =
+        tail(CumulativeSquaredErrorImprovement, 1L),
+      FinalCumulativeCRPSImprovement = tail(CumulativeCRPSImprovement, 1L)
+    ),
+    by = .(Benchmark, ReferenceBenchmark)
+  ]
+
+  stopifnot(
+    all(
+      abs(
+        cumulative_validation$
+          TotalSquaredErrorImprovement - cumulative_validation$
+          FinalCumulativeSquaredErrorImprovement
+      ) / pmax(1,
+          abs(cumulative_validation$TotalSquaredErrorImprovement)
+        ) <= settings$Tolerance
+    ),
+    all(
+      abs(
+        cumulative_validation$
+          TotalCRPSImprovement - cumulative_validation$
+          FinalCumulativeCRPSImprovement
+      ) / pmax(1,
+          abs(cumulative_validation$TotalCRPSImprovement)
+        ) <= settings$Tolerance
+    )
+  )
+
+  write_table(cumulative_validation, "69_CumulativeLossValidation")
+
+  announce("Cumulative forecasting performance: PASSED")
+
+
+################################################################################
+# 18. DAILY LOSSES FOR STATISTICAL INFERENCE
+################################################################################
+
+################################################################################
+# 18.1 Pairwise Comparisons of the Eight Benchmarks
+################################################################################
+
+  # Keep all markets and hours together by delivery date for Script 16.
+  benchmark_names <- sort(unique(eligible$Benchmark))
+  benchmark_pairs <- combn(benchmark_names, 2L, simplify = FALSE)
+  benchmark_comparison_list <- list()
+  benchmark_pair_daily_list <- list()
+  benchmark_comparison_registry <- list()
+
+  for (i in seq_along(benchmark_pairs)) {
+    baseline_name <- benchmark_pairs[[i]][1L]
+    alternative_name <- benchmark_pairs[[i]][2L]
+    comparison_name <- paste0(alternative_name, "_vs_", baseline_name)
+    a <- matched_losses(
+      baseline = eligible[Benchmark == baseline_name],
+      alternative = eligible[Benchmark == alternative_name],
+      comparison_label = comparison_name,
+      framework_label = "BenchmarkComparison",
+      scheme_label = "Matched"
+    )
+    result <- summarize_matched_losses(a)
+    benchmark_comparison_list[[i]] <- result$Overall
+    benchmark_pair_daily_list[[i]] <- result$Daily
+    benchmark_comparison_registry[[i]] <-
+      data.table(
+        Comparison = comparison_name,
+        Baseline = baseline_name,
+        Alternative = alternative_name,
+        PositiveFavoursAlternative = TRUE,
+        ComparedObservations = nrow(a)
+      )
+    cat(
+      sprintf(
+        "[%02d/%02d] %s | Matched losses prepared\n",
+        i,
+        length(benchmark_pairs),
+        comparison_name
+      )
+    )
+    flush.console()
+    rm(a, result)
+  }
+
+  benchmark_comparison_registry <- rbindlist(benchmark_comparison_registry)
+  benchmark_pairwise_comparison <- rbindlist(benchmark_comparison_list)
+  benchmark_pair_daily <- rbindlist(benchmark_pair_daily_list)
+  stopifnot(
+    nrow(benchmark_comparison_registry) == 28L,
+    nrow(benchmark_pairwise_comparison) == 28L * length(loss_metrics),
+    nrow(benchmark_pair_daily) == 28L * 37190L
+  )
+  write_table(benchmark_comparison_registry, "70_StatisticalComparisonRegistry")
+  write_table(benchmark_pairwise_comparison, "71_AllPairwiseBenchmarkComparisons")
+
+  rm(benchmark_comparison_list, benchmark_pair_daily_list)
+  invisible(gc())
+
+################################################################################
+# 18.2 Direct and Indirect Forecasts
+################################################################################
+
+  # Use the direct forecast as the baseline. Positive gains favour the
+  # indirect forecast.
+  direct_indirect_specs <- list(
+    list(
+      Baseline = "DirectBICFixed",
+      Alternative = "IndirectBivariateBICFixed",
+      Label = "BivariateFixed_vs_DirectFixed"
+    ),
+    list(
+      Baseline = "DirectBICFixed",
+      Alternative = "IndirectMultivariateBICFixed",
+      Label = "MultivariateFixed_vs_DirectFixed"
+    ),
+    list(
+      Baseline = "DirectBICAdaptive",
+      Alternative = "IndirectBivariateBICAdaptive",
+      Label = "BivariateAdaptive_vs_DirectAdaptive"
+    ),
+    list(
+      Baseline = "DirectBICAdaptive",
+      Alternative = "IndirectMultivariateBICAdaptive",
+      Label = "MultivariateAdaptive_vs_DirectAdaptive"
+    )
+  )
+
+  direct_indirect_results <- list()
+
+  for (i in seq_along(direct_indirect_specs)) {
+    spec <- direct_indirect_specs[[i]]
+    baseline_name <- spec$Baseline
+    alternative_name <- spec$Alternative
+    a <- matched_losses(
+      baseline = eligible[Benchmark == baseline_name],
+      alternative = eligible[Benchmark == alternative_name],
+      comparison_label = spec$Label,
+      framework_label = "BIC",
+      scheme_label = if (grepl("Adaptive", spec$Label)) {
+        "Adaptive"
+      } else {
+        "Fixed"
+      }
+    )
+    direct_indirect_results[[i]] <- summarize_matched_losses(a)
+  }
+
+  direct_indirect_summary <- rbindlist(
+    lapply(direct_indirect_results, function(x) x$Overall)
+  )
+  direct_indirect_market <- rbindlist(
+    lapply(direct_indirect_results, function(x) x$Market)
+  )
+  direct_indirect_daily <- rbindlist(
+    lapply(direct_indirect_results, function(x) x$Daily)
+  )
+  write_table(direct_indirect_summary, "72_MatchedDirectIndirectForecastComparison")
+  write_table(direct_indirect_market, "73_MarketDirectIndirectForecastComparison")
+
+  rm(direct_indirect_results, a)
+  invisible(gc())
+
+################################################################################
+# 18.3 Matched Dependence Losses from Script 12
+################################################################################
+
+  dependence_daily <- as.data.table(
+    readRDS(source_paths[["SupplementaryDailyLosses"]])
+  )
+  dependence_daily[, Date := as.Date(Date)]
+
+  stopifnot(
+    nrow(dependence_daily) == 32L * 37200L,
+    uniqueN(dependence_daily[, .(Comparison, Framework, Scheme)]) == 32L
+  )
+
+  # The loss file has no separate completion checksum. Verify its keys and
+  # reconstruct the daily totals in the supplementary checkpoint.
+  comparison_keys <- c("Comparison", "Framework", "Scheme", "Date")
+  stopifnot(
+    !anyDuplicated(dependence_daily, by = c(comparison_keys, "PairID")),
+    all(dependence_daily$Date %in% forecast_dates)
+  )
+  reference_keys <- paste(target_panel$PairID, as.integer(target_panel$Date))
+  loss_index <- match(
+    paste(dependence_daily$PairID, as.integer(dependence_daily$Date)),
+    reference_keys
+  )
+  stopifnot(
+    !anyNA(loss_index),
+    all(dependence_daily$PH == target_panel$PH[loss_index]),
+    all(as.character(dependence_daily$Pair) == as.character(target_panel$Pair[loss_index])),
+    all(dependence_daily$BacktestEligible == target_panel$BacktestEligible[loss_index])
+  )
+
+  rm(reference_keys, loss_index)
+  dependence_daily <- dependence_daily[BacktestEligible == 1]
+  dependence_improvement_columns <- paste0(distribution_metrics, "Improvement")
+  stopifnot(
+    nrow(dependence_daily) == 32L * settings$ExpectedEligibleObservations,
+    all(dependence_improvement_columns %in% names(dependence_daily)),
+    all(vapply(dependence_daily[, ..dependence_improvement_columns],
+               function(x) all(is.finite(x)), logical(1)))
+  )
+  daily_check <- dependence_daily[,
+    c(list(EligibleObservations = .N), lapply(.SD, sum)),
+    by = comparison_keys,
+    .SDcols = dependence_improvement_columns
+  ]
+  daily_reference[, Date := as.Date(Date)]
+  setorderv(daily_reference, comparison_keys)
+  setorderv(daily_check, comparison_keys)
+  stopifnot(
+    nrow(daily_check) == 32L * n_test,
+    nrow(daily_reference) == nrow(daily_check),
+    all(vapply(c(comparison_keys, "EligibleObservations"), function(nm) {
+      all(daily_check[[nm]] == daily_reference[[nm]])
+    }, logical(1)))
+  )
+
+  dependence_loss_audit <- rbindlist(lapply(dependence_improvement_columns, function(nm) {
+    observed <- daily_check[[nm]]
+    expected <- daily_reference[[nm]]
+    stopifnot(length(expected) == length(observed))
+    data.table(
+      Metric = nm,
+      DailyGroups = length(observed),
+      MaximumRelativeError = max(abs(observed - expected) / pmax(1, abs(expected)))
+    )
+  }))
+
+  stopifnot(all(dependence_loss_audit$MaximumRelativeError <= settings$Tolerance))
+  write_table(dependence_loss_audit, "73a_SupplementaryDailyLossAudit")
+
+  rm(daily_reference, daily_check)
+
+  cat("\nMatched dependence loss records:",
+      nrow(dependence_daily), "\n")
+  cat("Expected matched dependence loss records:",
+      32L * 37190L, "\n")
+
+  announce("Matched dependence losses recovered: PASSED")
+
+################################################################################
+# 18.4 GAS and Static Copulas with Fixed Margins
+################################################################################
+
+  primary_gas_pairs <- unique(
+    forecasts[PrimarySelected == TRUE & Dimension == 2L & Type == "GAS", PairID]
+  )
+  stopifnot(length(primary_gas_pairs) == 39L)
+  gas_alternative <- forecasts[
+    PrimarySelected == TRUE & Dimension == 2L & Type == "GAS"
+  ]
+  gas_static <- get_route_forecasts(
+    "BIC",
+    "Fixed",
+    2L,
+    "StaticBIC"
+  )[
+    PairID %in% primary_gas_pairs
+  ]
+
+  gas_matched <- matched_losses(
+    baseline = gas_static,
+    alternative = gas_alternative,
+    comparison_label = "PrimaryGAS39_vs_StaticBIC",
+    framework_label = "BIC",
+    scheme_label = "Fixed",
+    require_equal_means = TRUE
+  )
+
+  gas_inference_results <- summarize_matched_losses(gas_matched)
+  gas_daily <- gas_inference_results$Daily
+  gas_excluded_daily <- copy(gas_daily[PairID != settings$RecoveryPairID])
+  gas_excluded_daily[, Comparison := "PrimaryGAS38_vs_StaticBIC_ExPostExclusion"]
+  gas_excluded_summary <- summarize_matched_losses(
+    gas_matched[PairID != settings$RecoveryPairID]
+  )$Overall
+  gas_excluded_summary[, Comparison := "PrimaryGAS38_vs_StaticBIC_ExPostExclusion"]
+  stopifnot(
+    uniqueN(gas_daily$PairID) == 39L,
+    uniqueN(gas_excluded_daily$PairID) == 38L
+  )
+  original_gas_crps <- primary_gas_comparison$Summary[
+    Metric == "CRPS",
+    MeanImprovement
+  ]
+  reconstructed_gas_crps <- gas_inference_results$Overall[
+    Metric == "CRPS",
+    MeanImprovement
+  ]
+  stopifnot(
+    length(original_gas_crps) == 1L,
+    length(reconstructed_gas_crps) == 1L,
+    abs(original_gas_crps - reconstructed_gas_crps) <= settings$Tolerance
+  )
+  write_table(gas_inference_results$Overall, "74_PrimaryGASInferenceComparison")
+  write_table(gas_excluded_summary, "75_GASExPostExclusionInferenceComparison")
+
+################################################################################
+# 18.5 GAS and Static Copulas with Weekly Margins
+################################################################################
+
+  # Check that both estimation schemes use the same 39 GAS selections.
+  weekly_final <- get_route_forecasts("BIC", "Adaptive", 2L, "FinalBIC")
+  weekly_static <- get_route_forecasts("BIC", "Adaptive", 2L, "StaticBIC")
+  gas_selection_audit <- merge(
+    unique(gas_alternative[, .(PairID, FixedModel = ModelID, FixedFamily = FamilyCode)]),
+    unique(weekly_final[Type == "GAS",
+                        .(PairID, WeeklyModel = ModelID, WeeklyFamily = FamilyCode)]),
+    by = "PairID",
+    all = TRUE
+  )
+  gas_selection_audit[, Unchanged :=
+    FixedModel == WeeklyModel & FixedFamily == WeeklyFamily]
+  stopifnot(
+    nrow(gas_selection_audit) == length(primary_gas_pairs),
+    all(gas_selection_audit$Unchanged),
+    setequal(gas_selection_audit$PairID, primary_gas_pairs),
+    all(weekly_static$Type == "Static")
+  )
+
+  # For the other 81 series, compare mean CRPS under both static selections.
+  static_check <- merge(
+    weekly_final[Type == "Static" & BacktestEligible == 1,
+                 .(PairID, Date, FinalCRPS = CRPS)],
+    weekly_static[!PairID %in% primary_gas_pairs & BacktestEligible == 1,
+                  .(PairID, Date, StaticCRPS = CRPS)],
+    by = c("PairID", "Date"),
+    all = TRUE
+  )
+  static_check <- static_check[,
+    .(
+      Observations = .N,
+      MeanDifference = mean(StaticCRPS - FinalCRPS),
+      MaximumAbsoluteDifference = max(abs(StaticCRPS - FinalCRPS))
+    ),
+    by = PairID
+  ]
+  stopifnot(
+    nrow(static_check) == 120L - length(primary_gas_pairs),
+    all(abs(static_check$MeanDifference) <= settings$Tolerance)
+  )
+  write_table(static_check, "75e_WeeklyStaticRouteAgreement")
+  weekly_selected <- weekly_final[Type == "GAS"]
+  weekly_selected_match <- matched_losses(
+    baseline = weekly_static[PairID %in% primary_gas_pairs],
+    alternative = weekly_selected,
+    comparison_label = "WeeklyGAS_vs_StaticBIC",
+    framework_label = "BIC",
+    scheme_label = "Adaptive",
+    require_equal_means = TRUE
+  )
+  weekly_gas <- summarize_matched_losses(weekly_selected_match)
+
+################################################################################
+# 18.6 Static Matches by Family and Rotation
+################################################################################
+
+  # ModelID links the two estimation schemes. Use the static matches from
+  # Script 12 without consulting the out-of-sample losses.
+  counterparts <- same_family_audit[!is.na(SelectedStaticForecastID)]
+  counterparts[, StaticModel := model_grid$ModelID[
+    match(SelectedStaticForecastID, model_grid$ForecastID)
+  ]]
+  stopifnot(
+    all(counterparts$GASForecastID %in% gas_alternative$ForecastID),
+    all(counterparts$FamilyCode ==
+      gas_selection_audit$WeeklyFamily[match(counterparts$PairID, gas_selection_audit$PairID)])
+  )
+  weekly_counterparts <- forecasts[
+    Framework == "BIC" & Scheme == "Adaptive" &
+      Dimension == 2L & Type == "Static" & ModelID %in% counterparts$StaticModel
+  ]
+  family_index <- match(weekly_counterparts$PairID, counterparts$PairID)
+  stopifnot(
+    nrow(counterparts) > 0L,
+    !anyNA(counterparts$StaticModel),
+    !anyDuplicated(counterparts$PairID),
+    !anyNA(family_index),
+    nrow(weekly_counterparts) == nrow(counterparts) * n_test,
+    all(weekly_counterparts$ModelID == counterparts$StaticModel[family_index]),
+    all(weekly_counterparts$FamilyCode == counterparts$FamilyCode[family_index]),
+    all(same_family_comparison$Summary$ComparedModels == nrow(counterparts))
+  )
+  weekly_family_match <- matched_losses(
+    baseline = weekly_counterparts,
+    alternative = weekly_selected[PairID %in% counterparts$PairID],
+    comparison_label = "WeeklyGAS_vs_SameFamilyStatic",
+    framework_label = "BIC",
+    scheme_label = "Adaptive",
+    require_equal_means = TRUE
+  )
+  weekly_family <- summarize_matched_losses(weekly_family_match)
+  weekly_gas_summary <- rbindlist(list(weekly_gas$Overall, weekly_family$Overall))
+  weekly_gas_models <- rbindlist(list(
+    weekly_gas$ModelResults,
+    weekly_family$ModelResults
+  ))
+  weekly_gas_daily <- rbindlist(list(weekly_gas$Daily, weekly_family$Daily))
+
+  # Reconcile the gain for the 39 GAS selections with the overall CRPS gain.
+  all_bic <- as.data.table(dependence_comparison_summary)[
+    Framework == "BIC" & Scheme == "Adaptive" &
+      Comparison == "BivariateFinalBIC_vs_StaticBIC" & Metric == "CRPS"
+  ]
+  selected_bic <- weekly_gas$Overall[Metric == "CRPS"]
+  stopifnot(
+    nrow(all_bic) == 1L,
+    nrow(selected_bic) == 1L,
+    abs(sum(weekly_gas$Daily$CRPSImprovement) / settings$ExpectedEligibleObservations -
+          all_bic$MeanImprovement) <= settings$Tolerance,
+    all(selected_bic$ComparedModels == length(primary_gas_pairs))
+  )
+  write_table(gas_selection_audit, "75a_FixedWeeklyGASSelectionAudit")
+  write_table(weekly_gas_summary, "75b_WeeklyGASComparisons")
+  write_table(weekly_gas_models, "75c_WeeklyGASByPairHour")
+
+  rm(
+    weekly_final, weekly_static, weekly_selected, weekly_counterparts,
+    weekly_selected_match, weekly_family_match, weekly_gas, weekly_family
+  )
+
+  rm(gas_static, gas_alternative, gas_matched)
+  invisible(gc())
+
+################################################################################
+# 18.7 Daily Sums and Means
+################################################################################
+
+  aggregate_daily_differences <- function(a, dataset_label) {
+    improvement_columns <- grep("Improvement$", names(a), value = TRUE)
+    stopifnot(length(improvement_columns) > 0L)
+    result <- a[,
+      c(list(EligibleObservations = .N), lapply(.SD, sum)),
+      by = .(Comparison, Framework, Scheme, Date),
+      .SDcols = improvement_columns
+    ]
+    result[, ComparisonFamily := dataset_label]
+    for (column in improvement_columns) {
+      new_column <- paste0(column, "_DailyMean")
+      result[, (new_column) := get(column) / EligibleObservations]
+    }
+    result
+  }
+
+  # Save the two weekly GAS comparisons separately from the original 85.
+  weekly_gas_aggregates <- aggregate_daily_differences(weekly_gas_daily, "WeeklyGAS")
+  setorder(weekly_gas_aggregates, Comparison, Date)
+  stopifnot(
+    nrow(weekly_gas_aggregates) == 2L * n_test,
+    !anyDuplicated(weekly_gas_aggregates, by = c("Comparison", "Date")),
+    all(weekly_gas_aggregates$EligibleObservations > 0),
+    all(is.finite(weekly_gas_aggregates$CRPSImprovement_DailyMean))
+  )
+  write_table(weekly_gas_aggregates, "75d_WeeklyGASDailyInputs")
+
+  daily_inference_inputs <- rbindlist(
+    list(
+      aggregate_daily_differences(benchmark_pair_daily, "AllBenchmarkPairs"),
+      aggregate_daily_differences(direct_indirect_daily, "MatchedDirectIndirect"),
+      aggregate_daily_differences(adaptive_daily, "AdaptiveFixed"),
+      aggregate_daily_differences(
+        marginal_sensitivity_daily,
+        "MarginalFrameworkSensitivity"
+      ),
+      aggregate_daily_differences(dependence_daily, "DependenceSpecification"),
+      aggregate_daily_differences(gas_daily, "PrimaryGAS"),
+      aggregate_daily_differences(gas_excluded_daily, "ExPostGASRecoverySensitivity")
+    ),
+    use.names = TRUE,
+    fill = TRUE
+  )
+
+  setorder(
+    daily_inference_inputs,
+    ComparisonFamily,
+    Comparison,
+    Framework,
+    Scheme,
+    Date
+  )
+
+  inference_audit <- daily_inference_inputs[,
+    .(
+      Days = .N,
+      UniqueDates = uniqueN(Date),
+      FirstDate = min(Date),
+      LastDate = max(Date),
+      EligibleObservations = sum(EligibleObservations),
+      MinimumDailyObservations = min(EligibleObservations),
+      MaximumDailyObservations = max(EligibleObservations),
+      AllDatesPresent = setequal(Date, forecast_dates)
+    ),
+    by = .(ComparisonFamily, Comparison, Framework, Scheme)
+  ]
+
+  stopifnot(
+    all(inference_audit$Days == 310L),
+    all(inference_audit$UniqueDates == 310L),
+    all(inference_audit$AllDatesPresent),
+    all(inference_audit$MinimumDailyObservations > 0),
+    nrow(inference_audit) == 28L + 4L + 3L + 16L + 32L + 1L + 1L
+  )
+  write_table(daily_inference_inputs, "76_DailyStatisticalInferenceInputs")
+  write_table(inference_audit, "77_StatisticalInferenceInputAudit")
+
+################################################################################
+# 18.8 Daily Loss Matrices and Duplicate Forecasts
+################################################################################
+
+  mcs_metrics <- c(
+    "AbsoluteError",
+    "SquaredError",
+    "CRPS",
+    "QLoss01",
+    "QLoss05",
+    "QLoss95",
+    "QLoss99",
+    "IntervalScore95"
+  )
+  benchmark_loss_matrices <- list()
+
+  for (metric in mcs_metrics) {
+    a <- benchmark_daily_losses[,
+      .(Date, Benchmark, DailyLoss = get(metric) / EligibleObservations)
+    ]
+    wide <- dcast(a, Date ~ Benchmark, value.var = "DailyLoss")
+    setorder(wide, Date)
+    stopifnot(
+      nrow(wide) == 310L,
+      ncol(wide) == 9L,
+      identical(wide$Date, forecast_dates)
+    )
+    matrix_result <- as.matrix(wide[, setdiff(names(wide), "Date"), with = FALSE])
+    rownames(matrix_result) <- as.character(wide$Date)
+    stopifnot(all(is.finite(matrix_result)))
+    benchmark_loss_matrices[[metric]] <- matrix_result
+  }
+
+  route_loss_matrices <- list()
+
+  for (metric in mcs_metrics) {
+    a <- route_daily_losses[,
+      .(Date, EvaluationID, DailyLoss = get(metric) / EligibleObservations)
+    ]
+    wide <- dcast(a, Date ~ EvaluationID, value.var = "DailyLoss")
+    setorder(wide, Date)
+    matrix_result <- as.matrix(wide[, setdiff(names(wide), "Date"), with = FALSE])
+    rownames(matrix_result) <- as.character(wide$Date)
+    stopifnot(
+      nrow(matrix_result) == 310L,
+      ncol(matrix_result) == nrow(route_definitions),
+      all(is.finite(matrix_result))
+    )
+    route_loss_matrices[[metric]] <- matrix_result
+  }
+
+  # Identify identical loss paths before the model confidence set tests.
+  route_duplicate_audit <- rbindlist(
+    lapply(
+      names(route_loss_matrices),
+      function(metric) {
+        M <- route_loss_matrices[[metric]]
+        keep <- !duplicated(t(M), MARGIN = 1L)
+        data.table(
+          Metric = metric,
+          OriginalRoutes = ncol(M),
+          UniqueLossPaths = sum(keep),
+          DuplicateLossPaths = sum(!keep)
+        )
+      }
+    )
+  )
+
+  write_table(route_duplicate_audit, "78_DuplicateRouteLossPathAudit")
+
+################################################################################
+# 18.9 Inference Inputs for Script 16
+################################################################################
+
+  inference_inputs <- list(
+    WeeklySchedule = weekly_schedule,
+    WeeklyInputAudit = weekly_input_audit,
+    WeeklyGASDaily = weekly_gas_daily,
+    WeeklyGASAggregatedDifferences = weekly_gas_aggregates,
+    WeeklyGASSelectionAudit = gas_selection_audit,
+    DependenceLossAudit = dependence_loss_audit,
+    Settings = settings,
+    BenchmarkPairwiseDaily = benchmark_pair_daily,
+    DirectIndirectDaily = direct_indirect_daily,
+    AdaptiveFixedDaily = adaptive_daily,
+    MarginalSensitivityDaily = marginal_sensitivity_daily,
+    DependenceSpecificationDaily = dependence_daily,
+    PrimaryGASDaily = gas_daily,
+    GASRecoverySensitivityDaily = gas_excluded_daily,
+    DailyAggregatedDifferences = daily_inference_inputs,
+    BenchmarkDailyLosses = benchmark_daily_losses,
+    RouteDailyLosses = route_daily_losses,
+    BenchmarkLossMatrices = benchmark_loss_matrices,
+    RouteLossMatrices = route_loss_matrices,
+    RouteDuplicateAudit = route_duplicate_audit,
+    ComparisonRegistry = benchmark_comparison_registry,
+    InferenceAudit = inference_audit,
+    ForecastDates = forecast_dates,
+    SourceMD5 = source_hashes,
+    DailyAggregation = TRUE,
+    CrossMarketIndependenceAssumed = FALSE,
+    CrossHourIndependenceAssumed = FALSE,
+    FormalInferencePerformed = FALSE
+  )
+
+  # Archive any existing inference file before resuming an incomplete run.
+  if (file.exists(inference_path)) {
+    archive_path <- tempfile(
+      pattern = "PreviousInferenceInputs_",
+      tmpdir = cpdir,
+      fileext = ".archive"
+    )
+    stopifnot(file.rename(inference_path, archive_path))
+  }
+
+  save_new(inference_inputs, inference_path)
+  inference_hash <- md5(inference_path)
+
+  rm(
+    inference_inputs,
+    benchmark_pair_daily,
+    direct_indirect_daily,
+    adaptive_daily,
+    marginal_sensitivity_daily,
+    dependence_daily,
+    gas_daily,
+    gas_excluded_daily
+  )
+
+  invisible(gc())
+
+  announce("Statistical inference inputs: COMPLETED")
+
+
+################################################################################
+# 19. TABLES AND FIGURES
+################################################################################
+
+################################################################################
+# 19.1 Figure Settings and Model Labels
+################################################################################
+
+  theme_thesis <- theme_minimal(base_size = 12) +
+    theme(
+      panel.grid.minor = element_blank(),
+      plot.title = element_blank(),
+      legend.position = "bottom"
+    )
+
+  save_figure <- function(plot, filename, width = 12, height = 8) {
+    ggsave(
+      filename = file.path(fig, filename),
+      plot = plot,
+      width = width,
+      height = height,
+      dpi = 300
+    )
+  }
+
+  benchmark_labels <- c(
+    DirectBICFixed = "Direct fixed",
+    DirectBICAdaptive = "Direct weekly",
+    HistoricalEmpirical = "Historical empirical",
+    MixedConvergence = "Mixed convergence",
+    IndirectBivariateBICFixed = "Bivariate fixed",
+    IndirectBivariateBICAdaptive = "Bivariate weekly",
+    IndirectMultivariateBICFixed = "Multivariate fixed",
+    IndirectMultivariateBICAdaptive = "Multivariate weekly"
+  )
+
+  benchmark_colors <- c(
+    DirectBICFixed = "#1B7837",
+    DirectBICAdaptive = "#5AAE61",
+    HistoricalEmpirical = "#777777",
+    MixedConvergence = "#B8860B",
+    IndirectBivariateBICFixed = "#2166AC",
+    IndirectBivariateBICAdaptive = "#67A9CF",
+    IndirectMultivariateBICFixed = "#762A83",
+    IndirectMultivariateBICAdaptive = "#AF8DC3"
+  )
+
+################################################################################
+# 19.2 Overall Forecast Accuracy
+################################################################################
+
+  thesis_table <- merge(
+    point_overall[, .(Benchmark, Observations, MeanForecastError, MAE, RMSE)],
+    distribution_overall,
+    by = c("Benchmark", "Observations")
+  )
+
+  thesis_table <- merge(
+    thesis_table,
+    interval_overall[
+      NominalCoverage == 0.95,
+      .(Benchmark, Coverage95 = Coverage, MeanIntervalWidth95 = MeanWidth)
+    ],
+    by = "Benchmark"
+  )
+
+  thesis_table <- merge(
+    thesis_table,
+    r2_overall[
+      ReferenceBenchmark == settings$MainBenchmark,
+      .(Benchmark, R2OOS, CRPSSkill)
+    ],
+    by = "Benchmark"
+  )
+
+  thesis_table <- merge(
+    thesis_table,
+    variance_overall[,
+      .(Benchmark, QLIKEObservations = Observations, MeanQLIKE, VarianceRatio)
+    ],
+    by = "Benchmark",
+    all.x = TRUE
+  )
+
+  thesis_table[, Model := unname(benchmark_labels[Benchmark])]
+  setorder(thesis_table, CRPS)
+  write_table(thesis_table, "79_ThesisOverallForecastPerformance")
+
+  cat("\nTHESIS OVERALL FORECAST PERFORMANCE\n")
+
+  print(
+    thesis_table[,
+      .(
+        Model,
+        MAE,
+        RMSE,
+        CRPS,
+        R2OOS,
+        MeanQLIKE,
+        Coverage95,
+        IntervalScore95,
+        QLoss99
+      )
+    ],
+    digits = 6
+  )
+
+################################################################################
+# 19.3 Root Mean Squared Error
+################################################################################
+
+  p1 <- ggplot(
+    thesis_table,
+    aes(x = reorder(Model, RMSE), y = RMSE, fill = Benchmark)
+  ) +
+    geom_col(width = 0.70, show.legend = FALSE) +
+    scale_fill_manual(values = benchmark_colors) +
+    coord_flip() +
+    labs(x = NULL, y = "RMSE (EUR/MWh)") +
+    theme_thesis
+
+  save_figure(p1, "01_OverallRMSE.png", 11, 7)
+
+################################################################################
+# 19.4 Continuous Ranked Probability Score
+################################################################################
+
+  p2 <- ggplot(
+    thesis_table,
+    aes(x = reorder(Model, CRPS), y = CRPS, fill = Benchmark)
+  ) +
+    geom_col(width = 0.70, show.legend = FALSE) +
+    scale_fill_manual(values = benchmark_colors) +
+    coord_flip() +
+    labs(x = NULL, y = "CRPS (EUR/MWh)") +
+    theme_thesis
+
+  save_figure(p2, "02_OverallCRPS.png", 11, 7)
+
+################################################################################
+# 19.5 Out-of-Sample R-Squared
+################################################################################
+
+  r2_plot <- r2_overall[ReferenceBenchmark == settings$MainBenchmark]
+  r2_plot[, Model := unname(benchmark_labels[Benchmark])]
+
+  p3 <- ggplot(
+    r2_plot,
+    aes(x = reorder(Model, R2OOS), y = 100 * R2OOS, fill = Benchmark)
+  ) +
+    geom_col(show.legend = FALSE, width = 0.70) +
+    geom_hline(yintercept = 0, linetype = "dashed") +
+    scale_fill_manual(values = benchmark_colors) +
+    coord_flip() +
+    labs(x = NULL, y = "Out-of-sample R-squared (%)") +
+    theme_thesis
+
+  save_figure(p3, "03_OutOfSampleR2.png", 11, 7)
+
+################################################################################
+# 19.6 CRPS by Market Pair and Delivery Hour
+################################################################################
+
+  main_plot_models <- c(
+    "DirectBICFixed",
+    "DirectBICAdaptive",
+    "IndirectBivariateBICFixed",
+    "IndirectBivariateBICAdaptive",
+    "IndirectMultivariateBICFixed",
+    "IndirectMultivariateBICAdaptive"
+  )
+
+  heatmap_data <- distribution_pair_hour[Benchmark %in% main_plot_models]
+  heatmap_data[, Model := unname(benchmark_labels[Benchmark])]
+
+  p4 <- ggplot(heatmap_data, aes(x = PH, y = Pair, fill = CRPS)) +
+    geom_tile() +
+    facet_wrap(~ Model, ncol = 2) +
+    scale_x_continuous(breaks = seq(1, 24, by = 3)) +
+    scale_fill_viridis_c() +
+    labs(x = "Delivery hour", y = NULL, fill = "CRPS") +
+    theme_thesis
+
+  save_figure(p4, "04_MarketHourCRPSHeatmap.png", 14, 10)
+
+################################################################################
+# 19.7 PIT Histograms
+################################################################################
+
+  pit_plot <- copy(pit_records)
+  pit_plot[, Model := unname(benchmark_labels[Benchmark])]
+
+  p5 <- ggplot(pit_plot, aes(x = PIT, y = after_stat(density))) +
+    geom_histogram(bins = 20, boundary = 0, fill = "#4477AA", color = "white") +
+    geom_hline(yintercept = 1, linetype = "dashed") +
+    facet_wrap(~ Model, ncol = 2) +
+    labs(x = "Predictive PIT", y = "Density") +
+    theme_thesis
+
+  save_figure(p5, "05_PredictivePITHistograms.png", 13, 11)
+
+################################################################################
+# 19.8 Monthly CRPS
+################################################################################
+
+  monthly_plot <- monthly_evaluation[Benchmark %in% main_plot_models]
+
+  p6 <- ggplot(
+    monthly_plot,
+    aes(x = ForecastMonth, y = CRPS, group = Benchmark, color = Benchmark)
+  ) +
+    geom_line(linewidth = 0.8) +
+    geom_point(size = 1.8) +
+    scale_color_manual(values = benchmark_colors, labels = benchmark_labels) +
+    labs(
+      x = NULL,
+      y = "Monthly CRPS (EUR/MWh)",
+      color = NULL,
+      caption = "November covers the first six delivery days only."
+    ) +
+    theme_thesis + theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+  save_figure(p6, "06_MonthlyCRPS.png", 13, 7)
+
+################################################################################
+# 19.9 Cumulative Reductions in Squared Error
+################################################################################
+
+  p7 <- ggplot(
+    cumulative_evaluation[
+      ReferenceBenchmark ==
+        settings$MainBenchmark & Benchmark != settings$MainBenchmark
+    ],
+    aes(x = Date, y = CumulativeSquaredErrorImprovement, color = Benchmark)
+  ) +
+    geom_line(linewidth = 0.8) +
+    geom_hline(yintercept = 0, linetype = "dashed") +
+    scale_color_manual(values = benchmark_colors, labels = benchmark_labels) +
+    labs(x = NULL, y = "Cumulative squared error improvement", color = NULL) +
+    theme_thesis
+
+  save_figure(p7, "07_CumulativeSquaredErrorImprovement.png", 13, 8)
+
+################################################################################
+# 19.10 Cumulative Reductions in CRPS
+################################################################################
+
+  p8 <- ggplot(
+    cumulative_evaluation[
+      ReferenceBenchmark ==
+        settings$MainBenchmark & Benchmark != settings$MainBenchmark
+    ],
+    aes(x = Date, y = CumulativeCRPSImprovement, color = Benchmark)
+  ) +
+    geom_line(linewidth = 0.8) +
+    geom_hline(yintercept = 0, linetype = "dashed") +
+    scale_color_manual(values = benchmark_colors, labels = benchmark_labels) +
+    labs(x = NULL, y = "Cumulative CRPS improvement", color = NULL) +
+    theme_thesis
+
+  save_figure(p8, "08_CumulativeCRPSImprovement.png", 13, 8)
+
+################################################################################
+# 19.11 Realised Price Divergence
+################################################################################
+
+  condition_plot <- realized_condition_summary[Benchmark %in% main_plot_models]
+
+  condition_plot[,
+    RealizedCondition := factor(
+      RealizedCondition,
+      levels = c("Convergence", "OtherNonzero", "HighDivergence", "ExtremeDivergence")
+    )
+  ]
+
+  p9 <- ggplot(
+    condition_plot,
+    aes(x = RealizedCondition, y = CRPS, fill = Benchmark)
+  ) +
+    geom_col(position = "dodge") +
+    scale_fill_manual(values = benchmark_colors, labels = benchmark_labels) +
+    labs(x = "Realized market condition (ex-post)", y = "Mean CRPS", fill = NULL) +
+    theme_thesis + theme(axis.text.x = element_text(angle = 20, hjust = 1))
+
+  save_figure(p9, "09_ExPostRealizedDivergenceCRPS.png", 13, 8)
+
+################################################################################
+# 19.12 Lagged Price Divergence
+################################################################################
+
+  lagged_plot <- lagged_condition_summary[Benchmark %in% main_plot_models]
+
+  lagged_plot[,
+    LaggedCondition := factor(
+      LaggedCondition,
+      levels = c("Convergence", "OtherNonzero", "HighDivergence", "ExtremeDivergence")
+    )
+  ]
+
+  p10 <- ggplot(lagged_plot, aes(x = LaggedCondition, y = CRPS, fill = Benchmark)) +
+    geom_col(position = "dodge") +
+    scale_fill_manual(values = benchmark_colors, labels = benchmark_labels) +
+    labs(x = "Market condition two days previously", y = "Mean CRPS", fill = NULL) +
+    theme_thesis + theme(axis.text.x = element_text(angle = 20, hjust = 1))
+
+  save_figure(p10, "10_PredeterminedMarketConditionCRPS.png", 13, 8)
+
+################################################################################
+# 19.13 Prediction Interval Scores
+################################################################################
+
+  interval_plot <- interval_overall[NominalCoverage %in% c(0.90, 0.95, 0.98)]
+  interval_plot[, Model := unname(benchmark_labels[Benchmark])]
+
+  p11 <- ggplot(
+    interval_plot,
+    aes(
+      x = reorder(Model, MeanIntervalScore),
+      y = MeanIntervalScore,
+      fill = Benchmark
+    )
+  ) +
+    geom_col(show.legend = FALSE) +
+    coord_flip() +
+    facet_wrap(~ NominalCoverage, scales = "free_x") +
+    scale_fill_manual(values = benchmark_colors) +
+    labs(x = NULL, y = "Mean interval score") +
+    theme_thesis
+
+  save_figure(p11, "11_PredictiveIntervalScorePerformance.png", 15, 8)
+
+################################################################################
+# 19.14 Monthly Gains from Weekly Estimation
+################################################################################
+
+  p12 <- ggplot(
+    monthly_adaptive_summary,
+    aes(
+      x = ForecastMonth,
+      y = MeanCRPSImprovement,
+      group = Comparison,
+      color = Comparison
+    )
+  ) +
+    geom_line(linewidth = 0.9) +
+    geom_point(size = 2) +
+    geom_hline(yintercept = 0, linetype = "dashed") +
+    scale_color_manual(
+      values = c(
+        DirectAdaptive_vs_Fixed = "#1B7837",
+        BivariateAdaptive_vs_Fixed = "#2166AC",
+        MultivariateAdaptive_vs_Fixed = "#762A83"
+      ),
+      labels = c(
+        DirectAdaptive_vs_Fixed = "Direct spread",
+        BivariateAdaptive_vs_Fixed = "Bivariate",
+        MultivariateAdaptive_vs_Fixed = "Multivariate"
+      )
+    ) +
+    labs(
+      x = NULL,
+      y = "Fixed CRPS minus weekly CRPS (EUR/MWh)",
+      color = NULL,
+      caption = "November covers the first six delivery days only."
+    ) +
+    theme_thesis + theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+  save_figure(p12, "12_MonthlyAdaptiveForecastImprovement.png", 13, 7)
+
+################################################################################
+# 19.15 Extreme Quantile Losses
+################################################################################
+
+  extreme_plot <- melt(
+    thesis_table,
+    id.vars = c("Benchmark", "Model"),
+    measure.vars = c("QLoss01", "QLoss05", "QLoss95", "QLoss99"),
+    variable.name = "Quantile",
+    value.name = "QuantileLoss",
+    variable.factor = FALSE
+  )
+
+  extreme_plot[,
+    Quantile := factor(
+      Quantile,
+      levels = c("QLoss01", "QLoss05", "QLoss95", "QLoss99"),
+      labels = c("1%", "5%", "95%", "99%")
+    )
+  ]
+
+  p13 <- ggplot(extreme_plot, aes(x = Model, y = QuantileLoss, fill = Benchmark)) +
+    geom_col(show.legend = FALSE) +
+    coord_flip() +
+    facet_wrap(~ Quantile, scales = "free_x") +
+    scale_fill_manual(values = benchmark_colors) +
+    labs(x = NULL, y = "Mean quantile loss") +
+    theme_thesis
+
+  save_figure(p13, "13_ExtremeQuantileForecastPerformance.png", 14, 10)
+
+################################################################################
+# 19.16 Sensitivity to BIC and AIC Selection
+################################################################################
+
+  marginal_plot <- marginal_sensitivity_overall[
+    Metric %in% c(
+      "SquaredError",
+      "CRPS",
+      "QLoss01",
+      "QLoss95",
+      "QLoss99",
+      "IntervalScore95"
+    )
+  ]
+
+  p14 <- ggplot(
+    marginal_plot,
+    aes(x = Metric, y = Comparison, fill = RelativeImprovement)
+  ) +
+    geom_tile(color = "white") +
+    geom_text(aes(label = sprintf("%.1f", RelativeImprovement)), size = 3) +
+    facet_wrap(~ Scheme) +
+    scale_fill_gradient2(
+      low = "#B2182B",
+      mid = "white",
+      high = "#2166AC",
+      midpoint = 0
+    ) +
+    labs(x = NULL, y = NULL, fill = "AIC improvement (%)") +
+    theme_thesis + theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+  save_figure(p14, "14_BICAICSensitivityHeatmap.png", 17, 9)
+
+################################################################################
+# 19.17 CRPS Gains by Weekly Refit Block
+################################################################################
+
+  weekly_plot <- copy(weekly_comparisons)
+  weekly_plot[, Model := factor(
+    Comparison,
+    levels = c("DirectAdaptive_vs_Fixed", "BivariateAdaptive_vs_Fixed",
+               "MultivariateAdaptive_vs_Fixed"),
+    labels = c("Direct spread", "Bivariate", "Multivariate")
+  )]
+
+  p15 <- ggplot(
+    weekly_plot,
+    aes(x = Block, y = MeanCRPSImprovement, fill = MeanCRPSImprovement >= 0)
+  ) +
+    geom_col(width = 0.83, show.legend = FALSE) +
+    geom_hline(yintercept = 0, linewidth = 0.35) +
+    facet_wrap(~ Model, ncol = 1) +
+    scale_fill_manual(values = c("TRUE" = "#2166AC", "FALSE" = "#B35806")) +
+    scale_x_continuous(breaks = c(1L, seq(5L, 45L, 5L))) +
+    labs(
+      x = "Refit block",
+      y = "Fixed CRPS minus weekly CRPS (EUR/MWh)",
+      caption = "Positive values favour weekly refitting. Block 45 covers two delivery days."
+    ) +
+    theme_thesis
+
+  save_figure(p15, "15_WeeklyCRPSImprovementByBlock.png", 12, 8)
+
+  announce("Thesis-ready tables and figures: COMPLETED")
+
+
+################################################################################
+# 20. VALIDATION AND OUTPUT FILES
+################################################################################
+
+################################################################################
+# 20.1 Final Checks on the Source Files
+################################################################################
+
+  source_hashes_after <- setNames(md5(source_paths), names(source_paths))
+  source_log_hashes_after <- setNames(md5(source_logs), names(source_logs))
+
+  stopifnot(
+    identical(source_hashes, source_hashes_after),
+    identical(source_log_hashes, source_log_hashes_after),
+    identical(inference_hash, md5(inference_path)),
+    nrow(point_overall) == 8L,
+    nrow(distribution_overall) == 8L,
+    nrow(thesis_table) == 8L,
+    nrow(point_pair_hour) == 960L,
+    nrow(distribution_pair_hour) == 960L,
+    nrow(route_map) == 4800L,
+    nrow(model_grid) == 2880L,
+    nrow(eligible) == 8L * 37190L,
+    nrow(interval_overall) == 32L,
+    nrow(monthly_evaluation) == 88L,
+    nrow(benchmark_comparison_registry) == 28L,
+    all(inference_audit$AllDatesPresent),
+    all(score_reconstruction$CRPSDiscrepancy <= settings$Tolerance),
+    all(score_reconstruction$RMSEDiscrepancy <= settings$Tolerance)
+  )
+
+  source_integrity_audit <- data.table(
+    Source = names(source_paths),
+    OriginalMD5 = unname(source_hashes),
+    FinalMD5 = unname(source_hashes_after),
+    Unchanged = unname(source_hashes) == unname(source_hashes_after)
+  )
+
+  write_table(source_integrity_audit, "80_FinalSourceIntegrityValidation")
+
+  announce("Final source integrity: PASSED")
+
+################################################################################
+# 20.2 Summary Functions
+################################################################################
+
+  get_metric <- function(benchmark_name, column_name) {
+    a <- thesis_table[Benchmark == benchmark_name]
+    stopifnot(nrow(a) == 1L)
+    a[[column_name]][1L]
+  }
+
+  get_best_model <- function(metric_name) {
+    values <- thesis_table[[metric_name]]
+    valid <- is.finite(values)
+    if (!any(valid)) {
+      return(NA_character_)
+    }
+    minimum <- min(values[valid])
+    paste(
+      thesis_table$Benchmark[
+        valid & abs(values - minimum) <= settings$ImprovementTolerance
+      ],
+      collapse = " / "
+    )
+  }
+
+  get_adaptive_improvement <- function(comparison_name, metric_name, column_name) {
+    a <- adaptive_overall[Comparison == comparison_name & Metric == metric_name]
+    stopifnot(nrow(a) == 1L)
+    a[[column_name]][1L]
+  }
+
+  get_condition_metric <- function(benchmark_name, condition_name, metric_name) {
+    a <- realized_condition_summary[
+      Benchmark == benchmark_name & RealizedCondition == condition_name
+    ]
+    if (nrow(a) != 1L) {
+      return(NA_real_)
+    }
+    a[[metric_name]][1L]
+  }
+
+  get_lagged_condition_metric <- function(
+    benchmark_name,
+    condition_name,
+    metric_name
+  ) {
+    a <- lagged_condition_summary[
+      Benchmark == benchmark_name & LaggedCondition == condition_name
+    ]
+    if (nrow(a) != 1L) {
+      return(NA_real_)
+    }
+    a[[metric_name]][1L]
+  }
+
+################################################################################
+# 20.3 Evaluation Summary
+################################################################################
+
+  summary13 <- data.frame(
+    Script = settings$Script,
+    RefitFrequency = settings$RefitFrequency,
+    WindowDays = settings$WindowDays,
+    RefitDays = settings$RefitDays,
+    ForecastHorizon = settings$ForecastHorizon,
+    WeeklyBlocks = nrow(weekly_schedule),
+    FinalBlockDays = tail(weekly_schedule$ForecastObservations, 1L),
+    MarginalFallbackBlocks = weekly_input_audit$FallbackBlocks[1L],
+    DirectFallbackBlocks = weekly_input_audit$FallbackBlocks[2L],
+    BICPairFallbackObservations = sum(exposure$PairFallback),
+    BICDirectFallbackObservations = sum(exposure$DirectFallback),
+    WeeklyGASModels = nrow(gas_selection_audit),
+    WeeklySameFamilyComparators = nrow(counterparts),
+    AdditionalWeeklyGASSeries = uniqueN(weekly_gas_aggregates$Comparison),
+    MatchedLossAuditMaxError = max(dependence_loss_audit$MaximumRelativeError),
+    Completed = TRUE,
+    BenchmarkModels = uniqueN(eligible$Benchmark),
+    BenchmarkForecastObservations = nrow(benchmarks),
+    EligibleBenchmarkObservations = nrow(eligible),
+    EligibleObservationsPerBenchmark = 37190L,
+    UniqueSimulationModels = nrow(model_grid),
+    OriginalDependenceRoutes = nrow(route_map),
+    AggregateDependenceConfigurations = nrow(route_definitions),
+    ForecastEvaluationDays = n_test,
+    MarketHourRelationships = uniqueN(eligible$PairID),
+    MaximumRealizedSpreadDifference =
+      max(alignment_audit$MaximumRealizedSpreadDifference),
+    MaximumForecastMeanEquivalenceError =
+      max(point_equivalence$MaximumMeanDifference),
+    MaximumRMSEReconstructionError = max(score_reconstruction$RMSEDiscrepancy),
+    MaximumCRPSReconstructionError = max(score_reconstruction$CRPSDiscrepancy),
+    BestRMSEModel = get_best_model("RMSE"),
+    BestMAEModel = get_best_model("MAE"),
+    BestCRPSModel = get_best_model("CRPS"),
+    BestQLIKEModel = get_best_model("MeanQLIKE"),
+    BestLower01Model = get_best_model("QLoss01"),
+    BestUpper95Model = get_best_model("QLoss95"),
+    BestUpper99Model = get_best_model("QLoss99"),
+    Best95IntervalScoreModel = get_best_model("IntervalScore95"),
+    Best98IntervalScoreModel = get_best_model("IntervalScore98"),
+    DirectAdaptiveRMSE = get_metric("DirectBICAdaptive", "RMSE"),
+    BivariateAdaptiveRMSE = get_metric("IndirectBivariateBICAdaptive", "RMSE"),
+    DirectAdaptiveCRPS = get_metric("DirectBICAdaptive", "CRPS"),
+    BivariateAdaptiveCRPS = get_metric("IndirectBivariateBICAdaptive", "CRPS"),
+    DirectAdaptiveR2OOS = get_metric("DirectBICAdaptive", "R2OOS"),
+    BivariateAdaptiveR2OOS = get_metric("IndirectBivariateBICAdaptive", "R2OOS"),
+    DirectAdaptiveCRPSSkill = get_metric("DirectBICAdaptive", "CRPSSkill"),
+    BivariateAdaptiveCRPSSkill =
+      get_metric("IndirectBivariateBICAdaptive", "CRPSSkill"),
+    DirectAdaptiveCRPSImprovementPercent =
+      get_adaptive_improvement(
+        "DirectAdaptive_vs_Fixed",
+        "CRPS",
+        "RelativeImprovement"
+      ),
+    BivariateAdaptiveCRPSImprovementPercent =
+      get_adaptive_improvement(
+        "BivariateAdaptive_vs_Fixed",
+        "CRPS",
+        "RelativeImprovement"
+      ),
+    MultivariateAdaptiveCRPSImprovementPercent =
+      get_adaptive_improvement(
+        "MultivariateAdaptive_vs_Fixed",
+        "CRPS",
+        "RelativeImprovement"
+      ),
+    DirectAdaptiveConvergenceCRPS =
+      get_condition_metric("DirectBICAdaptive", "Convergence", "CRPS"),
+    BivariateAdaptiveConvergenceCRPS =
+      get_condition_metric("IndirectBivariateBICAdaptive", "Convergence", "CRPS"),
+    DirectAdaptiveExtremeDivergenceCRPS =
+      get_condition_metric("DirectBICAdaptive", "ExtremeDivergence", "CRPS"),
+    BivariateAdaptiveExtremeDivergenceCRPS =
+      get_condition_metric(
+        "IndirectBivariateBICAdaptive",
+        "ExtremeDivergence",
+        "CRPS"
+      ),
+    DirectAdaptiveLaggedExtremeCRPS =
+      get_lagged_condition_metric("DirectBICAdaptive", "ExtremeDivergence", "CRPS"),
+    BivariateAdaptiveLaggedExtremeCRPS =
+      get_lagged_condition_metric(
+        "IndirectBivariateBICAdaptive",
+        "ExtremeDivergence",
+        "CRPS"
+      ),
+    CommonVarianceEvaluationObservations = nrow(variance_common_keys),
+    PITAvailableBenchmarkModels = uniqueN(pit_records$Benchmark),
+    PITObservations = nrow(pit_records),
+    PITClippedObservations = sum(pit_records$PITClipped),
+    NominalPITDiagnosticTests = nrow(pit_tests),
+    AvailablePITDiagnosticPValues = sum(is.finite(pit_tests$PValue)),
+    MatchedBenchmarkComparisons = nrow(benchmark_comparison_registry),
+    MatchedMarginalFrameworkComparisons = marginal_counter,
+    MatchedDependenceComparisons = 32L,
+    StatisticalInferenceComparisonSeries = nrow(inference_audit),
+    StatisticalInferenceDailyRecords = nrow(daily_inference_inputs),
+    InferenceInputValidationFailures = sum(!inference_audit$AllDatesPresent),
+    NumericallyRecoveredModelsRetained = length(recovered_ids),
+    AdditionalEstimations = 0L,
+    AdditionalSimulations = 0L,
+    PrimaryResultsChanged = FALSE,
+    SourceCheckpointsChanged = FALSE,
+    ComparativeFormalInferencePerformed = FALSE,
+    ExPostConditioningPerformed = TRUE,
+    PredeterminedConditioningPerformed = TRUE,
+    ForecastEvaluationCompleted = TRUE,
+    StatisticalInferenceInputsCompleted = TRUE,
+    InferenceInputsMD5 = inference_hash
+  )
+
+################################################################################
+# 20.4 Review File
+################################################################################
+
+  # Store the same review in the text file and the checkpoint.
+  print_review_table <- function(heading, x) {
+    cat("\n", heading, "\n\n", sep = "")
+    print(as.data.frame(x), row.names = FALSE, digits = 7)
+  }
+
+  build_review <- function() {
+    previous_options <- options(width = 190, max.print = 100000L)
+    on.exit(options(previous_options), add = TRUE)
+    capture.output({
+      cat("SCRIPT 13 | FORECAST EVALUATION | WEEKLY365\n")
+      cat("Fixed BIC and FinalBIC remain the primary specification.\n")
+      cat("Adaptive means weekly refitting on the preceding 365 days.\n")
+      cat("Positive improvements favour the alternative. Lower losses are better.\n")
+      cat("Calendar months group the scores of daily forecasts.\n")
+      print_review_table("01  Weekly input validation", weekly_input_audit)
+      print_review_table("02  Eligible observations", eligibility_audit)
+      print_review_table("03  Script 12 score reconstruction", score_reconstruction)
+      print_review_table("04  Overall forecast performance", thesis_table)
+      print_review_table("05  Weekly versus fixed by refit block", weekly_summary)
+      print_review_table("06  Weekly versus fixed by loss", adaptive_overall)
+      print_review_table("07  BIC against AIC", marginal_sensitivity_overall[
+        Metric %in% c("CRPS", "QLoss01", "QLoss99") & grepl("FinalBIC", Comparison)
+      ])
+      print_review_table("08  Direct versus indirect", direct_indirect_summary[
+        Metric %in% c("CRPS", "QLoss01", "QLoss05", "QLoss95", "QLoss99", "IntervalScore95")
+      ])
+      print_review_table("09  Dependence comparisons across all 120 pair-hours",
+        as.data.table(dependence_comparison_summary)[Framework == "BIC" & Metric == "CRPS"])
+      print_review_table("10  Selected GAS versus StaticBIC under fixed margins",
+        gas_inference_results$Overall[Metric %in% distribution_metrics])
+      print_review_table("11  Selected GAS and same-family comparisons under weekly margins",
+        weekly_gas_summary[Metric %in% distribution_metrics])
+      print_review_table("12  Marginal refits by market", marginal_by_zone)
+      print_review_table("13  BIC models with the most failed refits",
+        head(marginal_refits[Framework == "BIC" & FallbackBlocks > 0], 15L))
+      print_review_table("14  BIC fallback exposure on eligible spread observations",
+        fallback_counts)
+      print_review_table("15  Matched CRPS on overlapping fallback subsets",
+        fallback_matched)
+      print_review_table("16  PIT diagnostics", pit_overall)
+      print_review_table("17  Nominal PIT tests and Holm adjustments", pit_test_summary)
+      print_review_table("18  Predictive intervals", interval_overall)
+      print_review_table("19  Realized market conditions, descriptive only",
+        realized_condition_summary)
+      print_review_table("20  Market conditions two days previously", lagged_condition_summary)
+      print_review_table("21  Market-specific forecast evaluation", market_rankings)
+      print_review_table("22  Pair-hour rankings", ranking_summary[Metric == "CRPS"])
+      print_review_table("23  Daily comparisons for Script 16", inference_audit[
+        , .(Series = .N, MinimumDays = min(Days), MaximumDays = max(Days)),
+        by = ComparisonFamily
+      ])
+      print_review_table("24  Matched loss validation", dependence_loss_audit)
+      print_review_table("25  Source integrity", source_integrity_audit)
+      print_review_table("26  Evaluation summary", data.frame(
+        Measure = names(summary13),
+        Value = vapply(summary13, function(z) as.character(z[1L]), character(1))
+      ))
+      cat("\nEND OF SCRIPT 13 REVIEW\n")
+    })
+  }
+
+  review_lines <- build_review()
+
+################################################################################
+# 20.5 Forecast Evaluation Checkpoint
+################################################################################
+
+  checkpoint <- list(
+    WeeklySchedule = weekly_schedule,
+    WeeklyInputAudit = weekly_input_audit,
+    WeeklyEvaluation = weekly_evaluation,
+    WeeklyScoreReconstruction = weekly_reconstruction,
+    WeeklyComparisons = weekly_comparisons,
+    WeeklySummary = weekly_summary,
+    MarginalRefitsByModel = marginal_refits,
+    MarginalRefitsByZone = marginal_by_zone,
+    FallbackExposure = exposure,
+    FallbackCounts = fallback_counts,
+    MatchedFallbackCRPS = fallback_matched,
+    WeeklyGASSelectionAudit = gas_selection_audit,
+    WeeklyGASComparison = weekly_gas_summary,
+    WeeklyGASByPairHour = weekly_gas_models,
+    WeeklyStaticRouteAgreement = static_check,
+    WeeklyGASAggregatedDifferences = weekly_gas_aggregates,
+    DependenceLossAudit = dependence_loss_audit,
+    ReviewLines = review_lines,
+    ReviewPath = review_path,
+    Summary = summary13,
+    SourceValidation = source_validation,
+    SourceIntegrityAudit = source_integrity_audit,
+    BenchmarkDefinitions = benchmark_metadata,
+    BenchmarkForecasts = benchmarks,
+    EligibleScoredForecasts = eligible,
+    ForecastAlignmentAudit = alignment_audit,
+    EligibilityAudit = eligibility_audit,
+    ErrorAudit = error_audit,
+    ScoreReconstruction = score_reconstruction,
+    PointEquivalence = point_equivalence,
+    PointOverall = point_overall,
+    PointMarket = point_market,
+    PointHour = point_hour,
+    PointPairHour = point_pair_hour,
+    DistributionOverall = distribution_overall,
+    DistributionMarket = distribution_market,
+    DistributionHour = distribution_hour,
+    DistributionPairHour = distribution_pair_hour,
+    VarianceAvailability = variance_availability,
+    VarianceOverall = variance_overall,
+    VarianceMarket = variance_market,
+    VariancePairHour = variance_pair_hour,
+    CommonVarianceKeys = variance_common_keys,
+    R2Overall = r2_overall,
+    R2Market = r2_market,
+    R2Hour = r2_hour,
+    R2PairHour = r2_pair_hour,
+    PITRecords = pit_records,
+    PITAvailability = pit_availability,
+    PITOverall = pit_overall,
+    PITMarket = pit_market,
+    PITPairHour = pit_pair_hour,
+    PITTests = pit_tests,
+    PITTestSummary = pit_test_summary,
+    IntervalOverall = interval_overall,
+    IntervalMarket = interval_market,
+    IntervalPairHour = interval_pair_hour,
+    AdaptiveOverall = adaptive_overall,
+    AdaptiveMarket = adaptive_market,
+    AdaptivePairHour = adaptive_pair_hour,
+    MarginalSensitivityOverall = marginal_sensitivity_overall,
+    MarginalSensitivityMarket = marginal_sensitivity_market,
+    MarginalSensitivityPairHour = marginal_sensitivity_pair_hour,
+    RouteDefinitions = route_definitions,
+    RouteEvaluation = route_evaluation,
+    RouteMarketEvaluation = route_market_evaluation,
+    RoutePairHourEvaluation = route_pair_hour_evaluation,
+    DependenceComparisonSummary = dependence_comparison_summary,
+    DependenceModelComparison = dependence_model_comparison,
+    PrimaryGASComparison = primary_gas_comparison,
+    SameFamilyComparison = same_family_comparison,
+    GASRecoverySensitivity = gas_recovery_sensitivity,
+    HistoricalDivergenceThresholds = historical_thresholds,
+    ConditionAudit = condition_audit,
+    RealizedConditionSummary = realized_condition_summary,
+    RealizedConditionMarket = realized_condition_market,
+    LaggedConditionSummary = lagged_condition_summary,
+    LaggedConditionMarket = lagged_condition_market,
+    SpreadMagnitudeSummary = spread_magnitude_summary,
+    SpreadMagnitudeMarket = spread_magnitude_market,
+    SpreadDirectionSummary = spread_direction_summary,
+    ExtremeDirectionSummary = extreme_direction_summary,
+    MarketRankings = market_rankings,
+    PairHourRankings = pair_hour_rankings,
+    RankingSummary = ranking_summary,
+    MonthlyEvaluation = monthly_evaluation,
+    MonthlyMarketEvaluation = monthly_market_evaluation,
+    MonthlyAdaptiveSummary = monthly_adaptive_summary,
+    FallbackSummary = fallback_summary,
+    BenchmarkDailyLosses = benchmark_daily_losses,
+    RouteDailyLosses = route_daily_losses,
+    CumulativeEvaluation = cumulative_evaluation,
+    BenchmarkComparisonRegistry = benchmark_comparison_registry,
+    BenchmarkPairwiseComparison = benchmark_pairwise_comparison,
+    DirectIndirectSummary = direct_indirect_summary,
+    DirectIndirectMarket = direct_indirect_market,
+    GASInferenceComparison = gas_inference_results$Overall,
+    GASExPostExclusionComparison = gas_excluded_summary,
+    DailyInferenceInputs = daily_inference_inputs,
+    InferenceAudit = inference_audit,
+    BenchmarkLossMatrices = benchmark_loss_matrices,
+    RouteLossMatrices = route_loss_matrices,
+    RouteDuplicateAudit = route_duplicate_audit,
+    InferenceInputsPath = inference_path,
+    InferenceInputsMD5 = inference_hash,
+    MonteCarloSensitivityCandidates = monte_carlo_candidates,
+    ThesisForecastTable = thesis_table,
+    SupplementarySimulationSummary = supplementary_summary,
+    RouteMap = route_map,
+    ModelGrid = model_grid,
+    Settings = settings,
+    SourceMD5 = source_hashes,
+    SourceLogMD5 = source_log_hashes,
+    MarginalForecastingCheckpointMD5 = source_hashes[["MarginalForecasting"]],
+    DependenceForecastingCheckpointMD5 = source_hashes[["DependenceForecasting"]],
+    DirectSpreadForecastingCheckpointMD5 = source_hashes[["DirectSpreadForecasting"]],
+    PredictiveSimulationCheckpointMD5 = source_hashes[["PredictiveSimulation"]],
+    SupplementarySimulationResultsMD5 = source_hashes[["SupplementarySimulation"]],
+    EstimationDates = estimation_dates,
+    ForecastDates = forecast_dates,
+    Zones = zones,
+    ReferenceZone = reference_zone,
+    ForecastEvaluationCompleted = TRUE,
+    NumericalValidationCompleted = TRUE,
+    StatisticalInferenceInputsCompleted = TRUE,
+    PointForecastEvaluationCompleted = TRUE,
+    DistributionForecastEvaluationCompleted = TRUE,
+    VarianceForecastEvaluationCompleted = TRUE,
+    PredictiveIntervalEvaluationCompleted = TRUE,
+    OriginalPrimarySpecificationsRetained = TRUE,
+    ExPostConditioningPerformed = TRUE,
+    PredeterminedConditioningPerformed = TRUE,
+    NominalPITDiagnosticTestsPerformed = TRUE,
+    ComparativeFormalInferencePerformed = FALSE,
+    FormalVaRBacktestingPerformed = FALSE,
+    FormalESBacktestingPerformed = FALSE,
+    AdditionalEstimations = 0L,
+    AdditionalSimulations = 0L,
+    SourceCheckpointsChanged = FALSE,
+    PrimaryResultsChanged = FALSE,
+    OutOfSampleUsed = TRUE
+  )
+
+  pending_checkpoint <- tempfile(
+    pattern = "Weekly365_",
+    tmpdir = cpdir,
+    fileext = ".pending"
+  )
+  on.exit(unlink(pending_checkpoint), add = TRUE)
+  save_new(checkpoint, pending_checkpoint)
+  checkpoint_hash <- md5(pending_checkpoint)
+
+  announce("Forecast evaluation checkpoint staged for validation.")
+
+################################################################################
+# 20.6 Verification of the Saved Checkpoint
+################################################################################
+
+  rm(checkpoint, forecasts, condition_data, spreads, historical_spreads)
+  invisible(gc())
+  checkpoint_check <- readRDS(pending_checkpoint)
+  stopifnot(
+    identical(checkpoint_check$WeeklySchedule, weekly_schedule),
+    identical(checkpoint_check$ReviewLines, review_lines),
+    nrow(checkpoint_check$WeeklyEvaluation) == 360L,
+    nrow(checkpoint_check$WeeklyGASAggregatedDifferences) == 620L,
+    all(checkpoint_check$WeeklyGASSelectionAudit$Unchanged)
+  )
+
+  stopifnot(
+    isTRUE(checkpoint_check$ForecastEvaluationCompleted),
+    isTRUE(checkpoint_check$NumericalValidationCompleted),
+    isTRUE(checkpoint_check$StatisticalInferenceInputsCompleted),
+    nrow(checkpoint_check$PointOverall) == 8L,
+    nrow(checkpoint_check$DistributionOverall) == 8L,
+    nrow(checkpoint_check$RouteMap) == 4800L,
+    nrow(checkpoint_check$ModelGrid) == 2880L,
+    nrow(checkpoint_check$InferenceAudit) == 85L,
+    identical(checkpoint_check$SourceMD5, source_hashes),
+    identical(checkpoint_check$InferenceInputsMD5, md5(inference_path))
+  )
+
+  rm(checkpoint_check)
+  invisible(gc())
+
+  announce("Independent final checkpoint validation: PASSED")
+
+################################################################################
+# 20.7 Completion Record
+################################################################################
+
+  runtime <- as.numeric(difftime(Sys.time(), script_started, units = "secs"))
+
+  summary13$RuntimeSeconds <- runtime
+  summary13$CheckpointSizeMB <- file.info(pending_checkpoint)$size / 1024^2
+  summary13$InferenceInputsSizeMB <- file.info(inference_path)$size / 1024^2
+  summary13$CheckpointMD5 <- checkpoint_hash
+
+  stopifnot(
+    identical(source_hashes, setNames(md5(source_paths), names(source_paths))),
+    identical(source_log_hashes, setNames(md5(source_logs), names(source_logs)))
+  )
+
+  write_table(summary13, "81_FinalForecastEvaluationSummary")
+
+  # Check the pending log against both files before marking the run complete.
+  write.csv(summary13, pending_log, row.names = FALSE)
+  completion_check <- read.csv(pending_log, colClasses = "character")
+  stopifnot(
+    !file.exists(checkpoint_path),
+    !file.exists(completion),
+    identical(completion_check$Completed, "TRUE"),
+    identical(completion_check$CheckpointMD5, md5(pending_checkpoint)),
+    identical(completion_check$InferenceInputsMD5, md5(inference_path))
+  )
+  writeLines(review_lines, review_path)
+  stopifnot(
+    identical(readLines(review_path, warn = FALSE), review_lines),
+    file.rename(pending_checkpoint, checkpoint_path),
+    verified_run(pending_log),
+    file.rename(pending_log, completion)
+  )
+
+  announce("Weekly forecast evaluation and inference inputs verified and saved.")
+
+
+################################################################################
+# 21. RESULTS IN THE R CONSOLE
+################################################################################
+
+  cat("\n============================================================\n")
+  cat("FINAL FORECAST EVALUATION RESULTS\n")
+  cat("============================================================\n")
+
+################################################################################
+# 21.1 Weekly Refits and Overall Forecast Accuracy
+################################################################################
+
+  cat("\nWEEKLY VERSUS FIXED BY REFIT BLOCK\n")
+  print(weekly_summary, digits = 6)
+
+  cat("\nBIC FALLBACK SENSITIVITY ON MATCHED OBSERVATIONS\n")
+  print(fallback_matched, digits = 6)
+
+  cat("\nWEEKLY GAS COMPARISONS\n")
+  print(weekly_gas_summary[Metric == "CRPS"], digits = 7)
+
+  cat("\nOVERALL FORECAST PERFORMANCE\n")
+
+  print(
+    thesis_table[,
+      .(
+        Model,
+        Observations,
+        MAE,
+        RMSE,
+        CRPS,
+        R2OOS,
+        MeanQLIKE,
+        Coverage95,
+        IntervalScore95
+      )
+    ],
+    digits = 7
+  )
+
+################################################################################
+# 21.2 Out-of-Sample R-Squared
+################################################################################
+
+  cat("\nOUT-OF-SAMPLE R-SQUARED AND CRPS SKILL\n")
+
+  print(
+    r2_overall[
+      ReferenceBenchmark == settings$MainBenchmark,
+      .(Benchmark, R2OOS, MAESkill, CRPSSkill)
+    ],
+    digits = 7
+  )
+
+################################################################################
+# 21.3 Weekly and Fixed Forecasts
+################################################################################
+
+  cat("\nWEEKLY VERSUS FIXED FORECASTING\n")
+
+  print(
+    adaptive_overall[
+      Metric %in% c("SquaredError", "CRPS", "QLoss01", "QLoss95", "QLoss99"),
+      .(
+        Comparison,
+        Metric,
+        BaselineLoss,
+        AlternativeLoss,
+        MeanImprovement,
+        RelativeImprovement,
+        ImprovedModels
+      )
+    ],
+    digits = 7,
+    nrows = 100L
+  )
+
+################################################################################
+# 21.4 BIC and AIC
+################################################################################
+
+  cat("\nBIC VERSUS AIC FORECAST SENSITIVITY\n")
+
+  print(
+    marginal_sensitivity_overall[
+      Metric %in% c("CRPS", "QLoss99") &
+        grepl("FinalBIC", Comparison),
+      .(
+        Comparison,
+        Scheme,
+        Metric,
+        MeanImprovement,
+        RelativeImprovement,
+        ImprovedModels
+      )
+    ],
+    digits = 7
+  )
+
+################################################################################
+# 21.5 Direct and Indirect Forecasts
+################################################################################
+
+  cat("\nMATCHED DIRECT VERSUS INDIRECT FORECASTS\n")
+
+  print(
+    direct_indirect_summary[
+      Metric %in% c(
+        "SquaredError",
+        "CRPS",
+        "QLoss01",
+        "QLoss95",
+        "QLoss99",
+        "IntervalScore95"
+      ),
+      .(
+        Comparison,
+        Metric,
+        BaselineLoss,
+        AlternativeLoss,
+        RelativeImprovement,
+        ImprovedModels
+      )
+    ],
+    digits = 7,
+    nrows = 100L
+  )
+
+################################################################################
+# 21.6 Realised Price Convergence
+################################################################################
+
+  cat("\nEX-POST FORECAST PERFORMANCE DURING CONVERGENCE\n")
+
+  print(
+    realized_condition_summary[
+      RealizedCondition == "Convergence",
+      .(Benchmark, Observations, MAE, RMSE, CRPS, Coverage95)
+    ][order(CRPS)
+    ],
+    digits = 7
+  )
+
+################################################################################
+# 21.7 Realised Extreme Divergence
+################################################################################
+
+  cat("\nEX-POST FORECAST PERFORMANCE DURING EXTREME DIVERGENCE\n")
+
+  print(
+    realized_condition_summary[
+      RealizedCondition == "ExtremeDivergence",
+      .(
+        Benchmark,
+        Observations,
+        MeanAbsoluteRealizedSpread,
+        MAE,
+        RMSE,
+        CRPS,
+        QLoss95,
+        QLoss99,
+        Coverage95
+      )
+    ][order(CRPS)
+    ],
+    digits = 7
+  )
+
+################################################################################
+# 21.8 Lagged Extreme Divergence
+################################################################################
+
+  cat("\nFORECAST PERFORMANCE FOLLOWING EXTREME DIVERGENCE\n")
+
+  print(
+    lagged_condition_summary[
+      LaggedCondition == "ExtremeDivergence",
+      .(Benchmark, Observations, MAE, RMSE, CRPS, QLoss99, Coverage95)
+    ][order(CRPS)
+    ],
+    digits = 7
+  )
+
+################################################################################
+# 21.9 PIT Diagnostics
+################################################################################
+
+  cat("\nPREDICTIVE PIT DIAGNOSTICS\n")
+  print(pit_overall, digits = 7)
+
+################################################################################
+# 21.10 Variance Forecasts
+################################################################################
+
+  cat("\nCONDITIONAL VARIANCE FORECAST PERFORMANCE\n")
+  print(variance_overall, digits = 7)
+
+################################################################################
+# 21.11 GAS Forecast Gains
+################################################################################
+
+  cat("\nPRIMARY GAS FORECAST IMPROVEMENTS\n")
+
+  print(
+    gas_inference_results$Overall[
+      Metric %in% c("CRPS", "QLoss01", "QLoss95", "QLoss99", "IntervalScore95"),
+      .(Metric, ComparedModels, MeanImprovement, RelativeImprovement, ImprovedModels)
+    ],
+    digits = 7
+  )
+
+################################################################################
+# 21.12 Inference Inputs
+################################################################################
+
+  cat("\nSTATISTICAL INFERENCE INPUTS\n")
+
+  print(
+    inference_audit[,
+      .(
+        ComparisonSeries = .N,
+        MinimumDays = min(Days),
+        MaximumDays = max(Days),
+        ValidationFailures = sum(!AllDatesPresent)
+      ),
+      by = ComparisonFamily
+    ]
+  )
+
+################################################################################
+# 21.13 Evaluation Summary and File Locations
+################################################################################
+
+  cat("\n============================================================\n")
+  cat("FINAL FORECAST EVALUATION SUMMARY\n")
+  cat("============================================================\n")
+  print(summary13, digits = 8, row.names = FALSE)
+
+  cat("\nFINAL VALIDATION\n")
+  cat("Original source checkpoints unchanged: TRUE\n")
+  cat("Original primary specifications retained: TRUE\n")
+  cat("Original model parameters retained: TRUE\n")
+  cat("Additional parameter estimations: 0\n")
+  cat("Additional predictive simulations: 0\n")
+  cat("Forecast alignment validated: TRUE\n")
+  cat("Original benchmark scores reproduced: TRUE\n")
+  cat("Conditional market evaluation completed: TRUE\n")
+  cat("Predetermined market condition evaluation completed: TRUE\n")
+  cat("Statistical inference inputs completed: TRUE\n")
+  cat("Formal comparative inference performed: FALSE\n")
+  cat("Formal VaR backtesting performed: FALSE\n")
+  cat("Formal ES backtesting performed: FALSE\n")
+  cat("\nRuntime seconds:", round(runtime, 2), "\n")
+  cat("Runtime minutes:", round(runtime / 60, 2), "\n")
+
+  cat(
+    "Forecast evaluation checkpoint size (MB):",
+    round(summary13$CheckpointSizeMB, 2),
+    "\n"
+  )
+
+  cat(
+    "Statistical inference inputs size (MB):",
+    round(summary13$InferenceInputsSizeMB, 2),
+    "\n"
+  )
+  cat("\nFinal checkpoint:", checkpoint_path, "\n")
+  cat("Statistical inference inputs:", inference_path, "\n")
+  cat("Completion record:", completion, "\n")
+
+  cat("\nReview file: ", review_path, "\n", sep = "")
+  cat("Script 13 successfully completed.\n")
+  invisible(summary13)
+}
+
+
+################################################################################
+# 22. RUN FORECAST EVALUATION
+################################################################################
+
+run_forecast_evaluation_weekly()
