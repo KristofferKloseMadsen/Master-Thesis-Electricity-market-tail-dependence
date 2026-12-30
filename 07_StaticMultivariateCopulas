@@ -1,0 +1,3251 @@
+################################################################################
+# 07 STATIC MULTIVARIATE COPULAS
+################################################################################
+
+# Thesis:
+# Dynamic Tail Dependence and Hedging of Electricity Area-Price
+# Risk in European Day-Ahead Markets.
+#
+# Purpose:
+# Estimate a static copula for the six day-ahead prices at each delivery
+# hour using the fitted marginal distributions from Scripts 02 and 03.
+# Compare the five implied local-DE price pairs with the bivariate
+# copulas from Scripts 05 and 06.
+#
+# Estimation sample:
+# 01 January 2024 - 31 December 2025.
+#
+# Evaluation sample:
+# 01 January 2026 - 06 November 2026. All fits and comparisons in
+# this script use the estimation sample only.
+#
+# Empirical resolution:
+# Each hour has 731 daily observations of six probability integral
+# transforms (PITs). The column order is DK1, DK2, DE, BE, NL and FR.
+# DE denotes the Germany-Luxembourg bidding zone.
+#
+# Model specification:
+# Fit a Gaussian and a Student-t copula and evaluate independence.
+# Each elliptical copula has 15 correlations. The Student-t copula
+# also has one degrees-of-freedom parameter shared by all six zones.
+# Dependence parameters stay constant across dates for a given hour.
+#
+# Model selection:
+# Two sets of margins x 24 hours x three families give 144 candidates,
+# including 48 independence benchmarks. Select by BIC and AIC separately.
+# The primary results use BIC for both the margins and the copula.
+#
+# Reproducibility:
+# Start in the project folder in a fresh R session with mvtnorm and
+# ggplot2 installed. An interrupted run can reuse compatible candidates.
+# For a completed run, use Sections 1.1 and 14 to rebuild tables 36-51
+# from the saved checkpoint without repeating the estimation.
+#
+# Inputs:
+# 06_Checkpoints/03_MarginalDiagnostics/MarginalDiagnosticsCheckpoint.rds
+# 06_Checkpoints/04_DirectSpreadModels/DirectSpreadCheckpoint.rds
+# 06_Checkpoints/05_StaticBivariateCopulas/StaticBivariateCopulaCheckpoint.rds
+# 06_Checkpoints/06_DynamicBivariateCopulas/DynamicBivariateCopulaCheckpoint.rds
+# Completion records for Scripts 03-06 in 07_Logs/
+#
+# Outputs:
+# 04_Results/07_StaticMultivariateCopulas/Tables/
+# 04_Results/07_StaticMultivariateCopulas/Figures/
+# 06_Checkpoints/07_StaticMultivariateCopulas/MultivariateEstimationManifest.rds
+# 06_Checkpoints/07_StaticMultivariateCopulas/Candidates/
+# 06_Checkpoints/07_StaticMultivariateCopulas/StaticMultivariateCopulaCheckpoint.rds
+# 07_Logs/07_StaticMultivariateCopulas_Completed.csv
+################################################################################
+
+
+################################################################################
+# 1. SETUP
+################################################################################
+
+################################################################################
+# 1.1 Working Directory
+################################################################################
+
+# Start in the project folder or use the path set by Script 00.
+project_root <- normalizePath(
+  Sys.getenv("THESIS_PROJECT_ROOT", unset = getwd()),
+  winslash = "/", mustWork = TRUE
+)
+setwd(project_root)
+
+################################################################################
+# 1.2 Packages and Random Seed
+################################################################################
+
+script_started <- Sys.time()
+set.seed(2027)
+Sys.setenv(OMP_NUM_THREADS = 1, OPENBLAS_NUM_THREADS = 1, MKL_NUM_THREADS = 1)
+
+required_packages <- c("mvtnorm", "ggplot2")
+missing_packages <- required_packages[
+  !vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)
+]
+
+if (length(missing_packages) > 0L) {
+  stop(
+    paste("Install the following packages:", paste(missing_packages, collapse = ", "))
+  )
+}
+
+library(ggplot2)
+
+################################################################################
+# 1.3 Parameter Bounds and Numerical Tolerances
+################################################################################
+
+settings <- list(
+  Seed = 2027L,
+  Dimension = 6L,
+  Observations = 731L,
+  CorrelationParameterBound = 30,
+  DegreesOfFreedomBounds = c(2.01, 30),
+  LikelihoodTolerance = 1e-5,
+  DensityTolerance = 1e-7,
+  MatrixTolerance = 1e-10,
+  MinimumEigenvalue = 1e-10,
+  BoundaryTolerance = 1e-4,
+  MaximumIterations = 1500L,
+  RefinementIterations = 3000L,
+  Penalty = 1e12
+)
+
+################################################################################
+# 1.4 Bidding Zones, Delivery Hours and Estimation Sample
+################################################################################
+
+zones <- c("DK1", "DK2", "DE", "BE", "NL", "FR")
+reference_zone <- "DE"
+local_zones <- setdiff(zones, reference_zone)
+frameworks <- c("BIC", "AIC")
+hours <- 1:24
+
+estimation_start <- as.Date("2024-01-01")
+estimation_end <- as.Date("2025-12-31")
+expected_dates <- seq.Date(estimation_start, estimation_end, by = "day")
+stopifnot(length(expected_dates) == settings$Observations)
+
+################################################################################
+# 1.5 Project Folders
+################################################################################
+
+out <- "04_Results/07_StaticMultivariateCopulas"
+tab <- file.path(out, "Tables")
+fig <- file.path(out, "Figures")
+
+cpdir <- paste0("06_Checkpoints/", "07_StaticMultivariateCopulas")
+cache_dir <- file.path(cpdir, "Candidates")
+completion <- paste0("07_Logs/", "07_StaticMultivariateCopulas_Completed.csv")
+checkpoint_path <- file.path(cpdir, "StaticMultivariateCopulaCheckpoint.rds")
+manifest_path <- file.path(cpdir, "MultivariateEstimationManifest.rds")
+
+for (d in c(out, tab, fig, cpdir, cache_dir)) {
+  dir.create(d, recursive = TRUE, showWarnings = FALSE)
+  stopifnot(dir.exists(d))
+}
+
+################################################################################
+# 1.6 Checkpoint and Table Functions
+################################################################################
+
+md5 <- function(path) {
+  stopifnot(all(file.exists(path)))
+  unname(tools::md5sum(path))
+}
+
+write_table <- function(x, nm) {
+  write.csv(x, file.path(tab, paste0(nm, ".csv")), row.names = FALSE)
+}
+
+save_safe <- function(x, path) {
+  tmp <- paste0(path, ".tmp")
+  backup <- paste0(path, ".previous")
+  saveRDS(x, tmp)
+
+  # Read the temporary file before replacing the previous checkpoint.
+  invisible(readRDS(tmp))
+  if (file.exists(path)) {
+    stopifnot(file.copy(path, backup, overwrite = TRUE))
+    stopifnot(unlink(path) == 0L)
+  }
+  if (!file.rename(tmp, path)) {
+    if (file.exists(backup)) {
+      file.copy(backup, path, overwrite = TRUE)
+    }
+    stop("Could not publish checkpoint: ", path)
+  }
+  invisible(path)
+}
+
+read_safe <- function(path) {
+  if (!file.exists(path)) {
+    return(NULL)
+  }
+  tryCatch(readRDS(path), error = function(e) NULL)
+}
+
+combine_rows <- function(x) {
+  ans <- do.call(rbind, x)
+  rownames(ans) <- NULL
+  ans
+}
+
+max_abs_difference <- function(a, b) {
+  max(abs(a - b))
+}
+
+validate_dates <- function(actual, expected) {
+  inherits(actual, "Date") &&
+    inherits(expected, "Date") &&
+    length(actual) == length(expected) &&
+    !anyNA(actual) &&
+    !anyNA(expected) &&
+    !anyDuplicated(actual) &&
+    !is.unsorted(actual) &&
+    all(actual == expected)
+}
+
+################################################################################
+# 1.7 Protection of Completed Estimates
+################################################################################
+
+# Stop when the saved checkpoint matches its completion record.
+if (file.exists(checkpoint_path) && file.exists(completion)) {
+  existing_completion <- read.csv(completion)
+  if (
+    isTRUE(existing_completion$Completed) &&
+    identical(as.character(existing_completion$CheckpointMD5), md5(checkpoint_path))
+  ) {
+    stop(
+      "Script 07 is already finalized. ",
+      "Existing validated checkpoint preserved."
+    )
+  }
+}
+
+
+################################################################################
+# 2. INPUT DATA AND CHECKPOINTS
+################################################################################
+
+################################################################################
+# 2.1 Completion Records and File Checksums
+################################################################################
+
+source_paths <- c(
+  Marginal = paste0(
+    "06_Checkpoints/03_MarginalDiagnostics/",
+    "MarginalDiagnosticsCheckpoint.rds"
+  ),
+  Direct = paste0(
+    "06_Checkpoints/04_DirectSpreadModels/",
+    "DirectSpreadCheckpoint.rds"
+  ),
+  Static = paste0(
+    "06_Checkpoints/05_StaticBivariateCopulas/",
+    "StaticBivariateCopulaCheckpoint.rds"
+  ),
+  Dynamic = paste0(
+    "06_Checkpoints/06_DynamicBivariateCopulas/",
+    "DynamicBivariateCopulaCheckpoint.rds"
+  )
+)
+
+source_logs <- c(
+  Marginal = "07_Logs/03_MarginalDiagnostics_Completed.csv",
+  Direct = "07_Logs/04_DirectSpreadModels_Completed.csv",
+  Static = "07_Logs/05_StaticBivariateCopulas_Completed.csv",
+  Dynamic = "07_Logs/06_DynamicBivariateCopulas_Completed.csv"
+)
+
+stopifnot(all(file.exists(source_paths)), all(file.exists(source_logs)))
+source_hashes <- setNames(md5(source_paths), names(source_paths))
+source_validation <- vector("list", length(source_paths))
+
+for (i in seq_along(source_paths)) {
+  nm <- names(source_paths)[i]
+  record <- read.csv(source_logs[[nm]])
+  stopifnot(nrow(record) == 1L, isTRUE(record$Completed))
+  checksum_available <- "CheckpointMD5" %in% names(record)
+  checksum_valid <- if (checksum_available) {
+    identical(as.character(record$CheckpointMD5), source_hashes[[nm]])
+  } else {
+    NA
+  }
+  if (checksum_available && !checksum_valid) {
+    stop("Source checkpoint checksum mismatch: ", nm)
+  }
+  source_validation[[i]] <- data.frame(
+    Source = nm,
+    Checkpoint = source_paths[[nm]],
+    Completed = TRUE,
+    ChecksumAvailable = checksum_available,
+    ChecksumValid = checksum_valid,
+    MD5 = source_hashes[[nm]]
+  )
+}
+
+source_validation <- combine_rows(source_validation)
+print(source_validation, row.names = FALSE)
+write_table(source_validation, "01_SourceCheckpointValidation")
+
+################################################################################
+# 2.2 Inputs from Scripts 03-06
+################################################################################
+
+# Script 04 is checked for consistency. Its forecasts do not enter the copula.
+marginal_checkpoint <- readRDS(source_paths[["Marginal"]])
+direct_checkpoint <- readRDS(source_paths[["Direct"]])
+static_checkpoint <- readRDS(source_paths[["Static"]])
+dynamic_checkpoint <- readRDS(source_paths[["Dynamic"]])
+
+stopifnot(
+  isTRUE(marginal_checkpoint$EstimationCompleted),
+  isTRUE(marginal_checkpoint$PITDiagnosticsCompleted),
+  isTRUE(direct_checkpoint$EstimationCompleted),
+  isTRUE(direct_checkpoint$FinalRefinementCompleted),
+  isTRUE(static_checkpoint$EstimationCompleted),
+  isTRUE(static_checkpoint$NumericalValidationCompleted),
+  isTRUE(dynamic_checkpoint$EstimationCompleted),
+  isTRUE(dynamic_checkpoint$NumericalValidationCompleted),
+  nrow(dynamic_checkpoint$DynamicResults) == 4800L,
+  all(dynamic_checkpoint$DynamicResults$Valid),
+  identical(dynamic_checkpoint$OutOfSampleUsed, FALSE)
+)
+
+# Script 06 must refer to the same marginal, spread and static estimates.
+stopifnot(
+  identical(
+    as.character(dynamic_checkpoint$StaticCheckpointMD5),
+    source_hashes[["Static"]]
+  ),
+  identical(
+    as.character(dynamic_checkpoint$MarginalCheckpointMD5),
+    source_hashes[["Marginal"]]
+  ),
+  identical(
+    as.character(dynamic_checkpoint$DirectCheckpointMD5),
+    source_hashes[["Direct"]]
+  )
+)
+cat("\nSource checkpoint validation: PASSED\n")
+
+################################################################################
+# 2.3 Hourly PIT Matrices
+################################################################################
+
+# Use the same PITs as the bivariate models. Each row represents one date.
+Ulist <- list(
+  BIC = marginal_checkpoint$CopulaInputs,
+  AIC = marginal_checkpoint$AICCopulaInputs$Six
+)
+expected_hour_ids <- sprintf("PH%02d", hours)
+pit_validation <- list()
+pit_counter <- 0L
+
+for (framework in frameworks) {
+  stopifnot(
+    length(Ulist[[framework]]) == 24L,
+    !anyDuplicated(names(Ulist[[framework]])),
+    setequal(names(Ulist[[framework]]), expected_hour_ids)
+  )
+  for (ph in hours) {
+    hour_id <- sprintf("PH%02d", ph)
+    U <- as.matrix(Ulist[[framework]][[hour_id]])
+
+    stopifnot(
+      identical(dim(U), c(settings$Observations, settings$Dimension)),
+      !anyDuplicated(colnames(U)),
+      setequal(colnames(U), zones)
+    )
+
+    # Use the same column order for the PITs and every correlation matrix.
+    U <- U[, zones, drop = FALSE]
+
+    stopifnot(!is.null(rownames(U)))
+    U_dates <- as.Date(rownames(U))
+
+    # Compare dates by value so integer and double storage give the same result.
+    dates_valid <- validate_dates(U_dates, expected_dates)
+    if (!dates_valid) {
+      cat("\nPIT DATE VALIDATION FAILURE\n")
+      cat("Framework:", framework, "\n")
+      cat("Delivery hour:", ph, "\n")
+      cat("Actual observations:", length(U_dates), "\n")
+      cat("Expected observations:", length(expected_dates), "\n")
+      cat("\nMissing expected dates:\n")
+      print(setdiff(as.character(expected_dates), as.character(U_dates)))
+      cat("\nUnexpected dates:\n")
+      print(setdiff(as.character(U_dates), as.character(expected_dates)))
+      stop("PIT dates are not chronologically aligned.")
+    }
+    stopifnot(
+      dates_valid,
+      all(is.finite(U)),
+      all(U > 0 & U < 1)
+    )
+    Ulist[[framework]][[hour_id]] <- U
+    pit_counter <- pit_counter + 1L
+    pit_validation[[pit_counter]] <-
+      data.frame(
+        Framework = framework,
+        PH = ph,
+        Observations = nrow(U),
+        Dimension = ncol(U),
+        FirstDate = min(U_dates),
+        LastDate = max(U_dates),
+        MinimumPIT = min(U),
+        MaximumPIT = max(U),
+        MissingPIT = sum(is.na(U)),
+        InvalidPIT = sum(U <= 0 | U >= 1),
+        MissingDates = sum(is.na(U_dates)),
+        DuplicatedDates = sum(duplicated(U_dates)),
+        DateValuesMatch = dates_valid,
+        ChronologicalOrder = !is.unsorted(U_dates),
+        Valid = TRUE
+      )
+    cat(
+      sprintf(
+        "[%02d/48] %s | PH%02d | %d x %d PIT matrix | Dates valid\n",
+        pit_counter,
+        framework,
+        ph,
+        nrow(U),
+        ncol(U)
+      )
+    )
+  }
+}
+
+pit_validation <- combine_rows(pit_validation)
+
+stopifnot(
+  nrow(pit_validation) == 48L,
+  all(pit_validation$Valid),
+  all(pit_validation$DateValuesMatch),
+  all(pit_validation$ChronologicalOrder),
+  all(pit_validation$DuplicatedDates == 0),
+  all(pit_validation$MissingDates == 0)
+)
+
+write_table(pit_validation, "02_MultivariatePITValidation")
+cat("\nMultivariate PIT validation: PASSED\n")
+cat("PIT matrices:", nrow(pit_validation), "\n")
+
+
+################################################################################
+# 3. CORRELATION MATRICES
+################################################################################
+
+################################################################################
+# 3.1 From Free Parameters to a Correlation Matrix
+################################################################################
+
+d <- settings$Dimension
+k_correlation <- d * (d - 1L) / 2L
+stopifnot(k_correlation == 15L)
+
+# Place the 15 parameters below the diagonal of the unit triangular matrix L.
+# Normalising Q = L %*% t(L) gives a positive-definite correlation matrix.
+parameter_to_correlation <- function(p, d = 6L) {
+  stopifnot(length(p) == d * (d - 1L) / 2L, all(is.finite(p)))
+  L <- diag(d)
+  L[lower.tri(L)] <- p
+  Q <- tcrossprod(L)
+  cov2cor(Q)
+}
+
+################################################################################
+# 3.2 From a Correlation Matrix to Starting Parameters
+################################################################################
+
+# Scale each row of the Cholesky factor to make its diagonal entry one.
+correlation_to_parameter <- function(R) {
+  R <- as.matrix(R)
+  stopifnot(nrow(R) == ncol(R), all(is.finite(R)))
+  C <- t(chol(R))
+  L <- sweep(C, MARGIN = 1L, STATS = diag(C), FUN = "/")
+  as.numeric(L[lower.tri(L)])
+}
+
+################################################################################
+# 3.3 Matrix Checks
+################################################################################
+
+validate_correlation <- function(R) {
+  R <- as.matrix(R)
+  if (nrow(R) != ncol(R) || any(!is.finite(R))) {
+    return(list(Valid = FALSE))
+  }
+  symmetry_error <- max(abs(R - t(R)))
+  diagonal_error <- max(abs(diag(R) - 1))
+  ev <- eigen(R, symmetric = TRUE, only.values = TRUE)$values
+  min_eigen <- min(ev)
+  max_eigen <- max(ev)
+  off_diag <- R[upper.tri(R)]
+  C <- tryCatch(chol(R), error = function(e) NULL)
+  chol_valid <- !is.null(C)
+  valid <-
+    symmetry_error <= settings$MatrixTolerance &&
+    diagonal_error <= settings$MatrixTolerance &&
+    min_eigen > settings$MinimumEigenvalue &&
+    all(abs(off_diag) < 1) &&
+    chol_valid
+  list(
+    Valid = valid,
+    MinimumEigenvalue = min_eigen,
+    MaximumEigenvalue = max_eigen,
+    ConditionNumber = max_eigen / min_eigen,
+    SymmetryError = symmetry_error,
+    DiagonalError = diagonal_error,
+    MaximumAbsoluteCorrelation = max(abs(off_diag)),
+    LogDeterminant = if (chol_valid) {
+      2 * sum(log(diag(C)))
+    } else {
+      NA_real_
+    }
+  )
+}
+
+################################################################################
+# 3.4 Starting Matrices
+################################################################################
+
+# Regularisation applies only to starting values. Keep the fitted matrix as is.
+regularize_start <- function(R, minimum_eigenvalue = 1e-5) {
+  R <- (R + t(R)) / 2
+  diag(R) <- 1
+  ev <- eigen(R, symmetric = TRUE)
+  values <- pmax(ev$values, minimum_eigenvalue)
+  R_new <- ev$vectors %*%
+    diag(values, nrow = length(values)) %*%
+    t(ev$vectors)
+  R_new <- cov2cor(R_new)
+  R_new <- (R_new + t(R_new)) / 2
+  diag(R_new) <- 1
+  R_new
+}
+
+
+################################################################################
+# 4. COPULA LOG DENSITIES
+################################################################################
+
+################################################################################
+# 4.1 Independence
+################################################################################
+
+logdensity_independence <- function(U) {
+  rep(0, nrow(U))
+}
+
+################################################################################
+# 4.2 Gaussian Copula
+################################################################################
+
+# Use a triangular solve for the quadratic form in the joint normal density.
+logdensity_gaussian_z <- function(Z, R) {
+  C <- chol(R)
+  log_det <- 2 * sum(log(diag(C)))
+  transformed <- forwardsolve(t(C), t(Z))
+  q_joint <- colSums(transformed^2)
+  q_marginal <- rowSums(Z^2)
+  -0.5 * (log_det + q_joint - q_marginal)
+}
+
+logdensity_gaussian <- function(U, R) {
+  Z <- qnorm(U)
+  logdensity_gaussian_z(Z, R)
+}
+
+################################################################################
+# 4.3 Student-t Copula
+################################################################################
+
+# Recalculate the quantiles for each trial value of nu. Subtract the six
+# univariate log densities from the joint log density.
+logdensity_student <- function(U, R, nu) {
+  d <- ncol(U)
+  X <- qt(U, df = nu)
+  C <- chol(R)
+  log_det <- 2 * sum(log(diag(C)))
+  transformed <- forwardsolve(t(C), t(X))
+  q_joint <- colSums(transformed^2)
+
+  log_joint <- lgamma((nu + d) / 2) - lgamma(nu / 2) -
+    (d / 2) * log(nu * pi) - 0.5 * log_det -
+    ((nu + d) / 2) * log1p(q_joint / nu)
+  log_marginal <- rowSums(dt(X, df = nu, log = TRUE))
+
+  log_joint - log_marginal
+}
+
+################################################################################
+# 4.4 Log Density by Family and Reference Calculation
+################################################################################
+
+copula_logdensity <- function(U, family, R, nu = NA_real_) {
+  switch(
+    family,
+    Independence = logdensity_independence(U),
+    Gaussian = logdensity_gaussian(U, R),
+    StudentT = logdensity_student(U, R, nu),
+    stop("Unknown copula family: ", family)
+  )
+}
+
+reference_logdensity <- function(U, family, R, nu = NA_real_) {
+  if (family == "Independence") {
+    return(rep(0, nrow(U)))
+  }
+  if (family == "Gaussian") {
+    Z <- qnorm(U)
+    return(
+      mvtnorm::dmvnorm(
+        Z,
+        mean = rep(0, ncol(U)),
+        sigma = R,
+        log = TRUE
+      ) - rowSums(dnorm(Z, log = TRUE))
+    )
+  }
+  if (family == "StudentT") {
+    X <- qt(U, df = nu)
+    return(
+      mvtnorm::dmvt(
+        X,
+        delta = rep(0, ncol(U)),
+        sigma = R,
+        df = nu,
+        log = TRUE,
+        type = "shifted"
+      ) - rowSums(dt(X, df = nu, log = TRUE))
+    )
+  }
+  stop("Unknown family.")
+}
+
+################################################################################
+# 4.5 Numerical Checks
+################################################################################
+
+# Include central and extreme PIT values in the density checks.
+U_test <- matrix(
+  c(
+    0.01, 0.10, 0.20, 0.30, 0.80, 0.95,
+    0.90, 0.70, 0.20, 0.05, 0.30, 0.50,
+    0.50, 0.50, 0.50, 0.50, 0.50, 0.50,
+    0.99, 0.95, 0.90, 0.85, 0.80, 0.75,
+    0.01, 0.05, 0.10, 0.15, 0.20, 0.25,
+    1e-10, 0.90, 0.25, 0.75, 0.40, 1 - 1e-10
+  ),
+  ncol = 6L,
+  byrow = TRUE
+)
+
+R_identity <- diag(6L)
+R_equicorrelation <- matrix(0.40, nrow = 6L, ncol = 6L)
+diag(R_equicorrelation) <- 1
+R_negative <- matrix(-0.15, nrow = 6L, ncol = 6L)
+diag(R_negative) <- 1
+R_mixed <- parameter_to_correlation(seq(-0.7, 0.9, length.out = 15L))
+
+test_matrices <- list(
+  Identity = R_identity,
+  Positive = R_equicorrelation,
+  Negative = R_negative,
+  Mixed = R_mixed
+)
+
+unit_audit <- list()
+counter <- 0L
+
+for (matrix_name in names(test_matrices)) {
+  R <- test_matrices[[matrix_name]]
+  a_matrix <- validate_correlation(R)
+  stopifnot(isTRUE(a_matrix$Valid))
+  p <- correlation_to_parameter(R)
+  reconstructed <- parameter_to_correlation(p)
+  reconstruction_error <- max_abs_difference(R, reconstructed)
+  stopifnot(reconstruction_error <= settings$MatrixTolerance)
+  for (family in c("Gaussian", "StudentT")) {
+    nu_values <- if (family == "Gaussian") {
+      NA_real_
+    } else {
+      c(2.01, 3, 5, 10, 30)
+    }
+    for (nu in nu_values) {
+      a <- copula_logdensity(U_test, family, R, nu)
+      b <- reference_logdensity(U_test, family, R, nu)
+      density_error <- max_abs_difference(a, b)
+      counter <- counter + 1L
+      unit_audit[[counter]] <- data.frame(
+        Matrix = matrix_name,
+        Family = family,
+        Nu = nu,
+        MaximumDensityError = density_error,
+        MatrixReconstructionError = reconstruction_error,
+        Valid = all(is.finite(a)) &&
+          all(is.finite(b)) &&
+          density_error <= settings$DensityTolerance
+      )
+    }
+  }
+}
+
+unit_audit <- combine_rows(unit_audit)
+
+# The Gaussian copula reduces to independence at R = I.
+# At finite nu the Student-t copula still has a common random scale.
+gaussian_independence_error <- max(abs(logdensity_gaussian(U_test, diag(6L))))
+
+write_table(unit_audit, "03_DeterministicDensityValidation")
+print(unit_audit, row.names = FALSE)
+stopifnot(
+  all(unit_audit$Valid),
+  gaussian_independence_error <=
+    settings$DensityTolerance
+)
+
+cat(
+  "\nMaximum deterministic density discrepancy:",
+  max(unit_audit$MaximumDensityError),
+  "\n"
+)
+cat("Gaussian independence discrepancy:", gaussian_independence_error, "\n")
+
+
+################################################################################
+# 5. MULTIVARIATE MAXIMUM LIKELIHOOD ESTIMATION
+################################################################################
+
+################################################################################
+# 5.1 Candidate Models
+################################################################################
+
+candidate_catalogue <- data.frame(
+  Family = c("Independence", "Gaussian", "StudentT"),
+  FamilyCode = c(0L, 1L, 2L),
+  K = c(0L, 15L, 16L),
+  TailDependence = c(FALSE, FALSE, TRUE),
+  TimeVarying = FALSE
+)
+
+candidate_grid <- expand.grid(
+  Family = candidate_catalogue$Family,
+  PH = hours,
+  Framework = frameworks,
+  stringsAsFactors = FALSE
+)
+family_index <- match(candidate_grid$Family, candidate_catalogue$Family)
+candidate_grid$FamilyCode <- candidate_catalogue$FamilyCode[family_index]
+candidate_grid$K <- candidate_catalogue$K[family_index]
+
+candidate_grid$ModelID <- sprintf(
+  "%s_PH%02d_MV_F%02d",
+  candidate_grid$Framework,
+  candidate_grid$PH,
+  candidate_grid$FamilyCode
+)
+stopifnot(nrow(candidate_grid) == 144L, !anyDuplicated(candidate_grid$ModelID))
+
+write_table(candidate_catalogue, "04_MultivariateCandidateCatalogue")
+write_table(candidate_grid, "05_MultivariateCandidateGrid")
+print(table(candidate_grid$Framework, candidate_grid$Family))
+
+################################################################################
+# 5.2 Starting Values
+################################################################################
+
+# For the Student-t copula, try five values of nu for each starting matrix.
+construct_starts <- function(U, family, gaussian_fit = NULL) {
+  d <- ncol(U)
+  Z <- qnorm(U)
+  R_normal <- regularize_start(cor(Z))
+
+  # Invert Kendall's tau to obtain a second starting matrix.
+  empirical_tau <- cor(U, method = "kendall")
+  R_tau <- regularize_start(sin(pi * empirical_tau / 2))
+
+  # Shrink the two estimates towards the identity for additional starts.
+  matrices <- list(
+    NormalScore = R_normal,
+    KendallTau = R_tau,
+    ShrunkNormal = 0.90 * R_normal + 0.10 * diag(d),
+    ShrunkKendall = 0.75 * R_tau + 0.25 * diag(d),
+    Independence = diag(d)
+  )
+  if (family == "StudentT" && !is.null(gaussian_fit)) {
+    matrices$GaussianMLE <- gaussian_fit$R
+  }
+  starts <- list()
+  counter <- 0L
+
+  for (nm in names(matrices)) {
+    R <- matrices[[nm]]
+    p <- correlation_to_parameter(R)
+    p <- pmax(
+      -settings$CorrelationParameterBound,
+      pmin(settings$CorrelationParameterBound, p)
+    )
+    if (family == "Gaussian") {
+      counter <- counter + 1L
+      starts[[counter]] <- list(Label = nm, Parameters = p)
+    } else {
+      for (nu in c(3, 5, 10, 20, 30)) {
+        counter <- counter + 1L
+        starts[[counter]] <- list(
+          Label = paste0(nm, "_Nu", nu),
+          Parameters = c(p, nu)
+        )
+      }
+    }
+  }
+
+  # Discard duplicate starts after rounding to 14 significant digits.
+  start_keys <- vapply(
+    starts,
+    function(x) {
+      paste(signif(x$Parameters, 14), collapse = "_")
+    },
+    character(1)
+  )
+  starts[!duplicated(start_keys)]
+}
+
+################################################################################
+# 5.3 Estimation and Convergence Checks
+################################################################################
+
+# Hold the fitted margins fixed and sum the daily copula log densities.
+# Return the fitted parameters, daily contributions and solver attempts.
+fit_multivariate <- function(row, U, gaussian_fit = NULL) {
+  started <- Sys.time()
+  family <- row$Family
+  n <- nrow(U)
+  d <- ncol(U)
+  k <- row$K
+
+  # The independence copula has unit density and no free parameters.
+  if (family == "Independence") {
+    R <- diag(d)
+    dimnames(R) <- list(colnames(U), colnames(U))
+    sm <- data.frame(
+      Framework = row$Framework,
+      PH = row$PH,
+      Family = family,
+      FamilyCode = row$FamilyCode,
+      ModelID = row$ModelID,
+      Observations = n,
+      Dimension = d,
+      K = k,
+      LogLik = 0,
+      AIC = 0,
+      BIC = 0,
+      Nu = NA_real_,
+      Valid = TRUE,
+      Method = "Analytical",
+      Convergence = 0L,
+      Attempts = 0L,
+      SuccessfulAttempts = 0L,
+      Refined = FALSE,
+      BestFeasibleLL = 0,
+      FeasibleLikelihoodSatisfied = TRUE,
+      CorrelationBoundary = FALSE,
+      NuLowerBoundary = FALSE,
+      NuUpperBoundary = FALSE,
+      AnyBoundary = FALSE,
+      MinimumEigenvalue = 1,
+      ConditionNumber = 1,
+      MaximumAbsoluteCorrelation = 0,
+      LogDeterminant = 0,
+      MaximumDensityError = 0,
+      MatrixReconstructionError = 0,
+      RuntimeSeconds = as.numeric(difftime(Sys.time(), started, units = "secs"))
+    )
+    return(
+      list(
+        Summary = sm,
+        Parameters = numeric(),
+        R = R,
+        Nu = NA_real_,
+        LogDensity = rep(0, n),
+        Attempts = list(),
+        Lower = numeric(),
+        Upper = numeric()
+      )
+    )
+  }
+
+  # The first 15 bounds apply to entries below the diagonal of L.
+  lower <- rep(-settings$CorrelationParameterBound, k_correlation)
+  upper <- rep(settings$CorrelationParameterBound, k_correlation)
+  if (family == "StudentT") {
+    lower <- c(lower, settings$DegreesOfFreedomBounds[1])
+    upper <- c(upper, settings$DegreesOfFreedomBounds[2])
+  }
+
+  # The Gaussian quantiles are fixed throughout the optimisation.
+  Z <- qnorm(U)
+
+  # The Student-t model adds one degrees-of-freedom parameter for this hour.
+  unpack <- function(p) {
+    R <- parameter_to_correlation(p[seq_len(k_correlation)], d = d)
+    nu <- if (family == "StudentT") {
+      p[k_correlation + 1L]
+    } else {
+      NA_real_
+    }
+    list(R = R, Nu = nu)
+  }
+
+  evaluate <- function(p) {
+    if (
+      length(p) != length(lower) ||
+      any(!is.finite(p)) ||
+      any(p < lower - 1e-10) ||
+      any(p > upper + 1e-10)
+    ) {
+      return(list(Valid = FALSE, LogLik = -Inf))
+    }
+    tryCatch({
+      pars <- unpack(p)
+      R <- pars$R
+      nu <- pars$Nu
+      density <- if (family == "Gaussian") {
+        logdensity_gaussian_z(Z, R)
+      } else {
+        logdensity_student(U, R, nu)
+      }
+      if (any(!is.finite(density))) {
+        return(list(Valid = FALSE, LogLik = -Inf))
+      }
+      list(
+        Valid = TRUE,
+        LogLik = sum(density),
+        R = R,
+        Nu = nu,
+        LogDensity = density
+      )
+    },
+    error = function(e) {
+      list(Valid = FALSE, LogLik = -Inf)
+    })
+  }
+
+  # Both solvers minimise the negative copula log likelihood.
+  objective <- function(p) {
+    a <- evaluate(p)
+    if (!isTRUE(a$Valid)) {
+      return(settings$Penalty)
+    }
+    -a$LogLik
+  }
+
+  starts <- construct_starts(U, family, gaussian_fit)
+
+  # A converged solution should match or improve on every feasible start.
+  starting_ll <- vapply(
+    starts,
+    function(a) {
+      z <- evaluate(a$Parameters)
+      if (isTRUE(z$Valid) && isTRUE(validate_correlation(z$R)$Valid)) {
+        z$LogLik
+      } else {
+        -Inf
+      }
+    },
+    numeric(1)
+  )
+  stopifnot(any(is.finite(starting_ll)))
+  best_feasible_ll <- max(starting_ll[is.finite(starting_ll)])
+
+  # The Gaussian copula can match independence exactly at R = I.
+  if (family == "Gaussian") {
+    best_feasible_ll <- max(0, best_feasible_ll)
+  }
+  attempts <- list()
+  best <- NULL
+
+  # Record the starting values, feasible likelihood and convergence status.
+  run_attempt <- function(p, method, label) {
+    p <- pmax(lower, pmin(upper, p))
+    start_result <- evaluate(p)
+    start_ll <- start_result$LogLik
+    if (
+      isTRUE(start_result$Valid) &&
+      isTRUE(validate_correlation(start_result$R)$Valid)
+    ) {
+      best_feasible_ll <<- max(best_feasible_ll, start_ll)
+    }
+    notes <- character()
+    result <- tryCatch(
+      withCallingHandlers({
+        if (method == "L-BFGS-B") {
+          optim(
+            par = p,
+            fn = objective,
+            method = "L-BFGS-B",
+            lower = lower,
+            upper = upper,
+            control = list(
+              maxit = settings$MaximumIterations,
+              factr = 1e5,
+              pgtol = 1e-7,
+              ndeps = rep(1e-5, length(p))
+            )
+          )
+        } else if (method == "nlminb") {
+          z <- nlminb(
+            start = p,
+            objective = objective,
+            lower = lower,
+            upper = upper,
+            control = list(
+              iter.max = settings$RefinementIterations,
+              eval.max = 5L * settings$RefinementIterations,
+              rel.tol = 1e-11
+            )
+          )
+          list(
+            par = z$par,
+            value = z$objective,
+            convergence = z$convergence,
+            message = z$message
+          )
+        } else {
+          stop("Unknown optimizer.")
+        }
+      },
+      warning = function(w) {
+        notes <<- c(notes, conditionMessage(w))
+        invokeRestart("muffleWarning")
+      }),
+      error = function(e) {
+        notes <<- c(notes, conditionMessage(e))
+        NULL
+      }
+    )
+    ll <- -Inf
+    convergence <- 999L
+    valid <- FALSE
+    feasible <- FALSE
+    p_est <- p
+    if (!is.null(result)) {
+      p_est <- result$par
+      convergence <- as.integer(result$convergence)
+      a <- evaluate(p_est)
+      if (isTRUE(a$Valid)) {
+        ll <- a$LogLik
+        matrix_check <- validate_correlation(a$R)
+        feasible <- isTRUE(matrix_check$Valid)
+        if (feasible) {
+          best_feasible_ll <<- max(best_feasible_ll, ll)
+          valid <- convergence == 0L && is.finite(result$value) &&
+            abs(ll + result$value) <= settings$LikelihoodTolerance
+        }
+      }
+      notes <- c(notes, as.character(result$message))
+    }
+    record <- list(
+      Method = method,
+      Label = label,
+      Start = p,
+      StartLL = start_ll,
+      Parameters = p_est,
+      LogLik = ll,
+      Convergence = convergence,
+      Feasible = feasible,
+      Valid = valid,
+      Warnings = paste(unique(notes), collapse = " | ")
+    )
+    attempts[[length(attempts) + 1L]] <<- record
+    if (valid) {
+      if (is.null(best) || ll > best$LogLik) {
+        best <<- record
+      }
+    }
+    invisible(record)
+  }
+
+  # Run L-BFGS-B from each distinct starting vector.
+  for (start in starts) {
+    run_attempt(p = start$Parameters, method = "L-BFGS-B", label = start$Label)
+  }
+
+  # Use nlminb for the best converged fit and up to three feasible solutions.
+  feasible_attempts <- attempts[
+    vapply(
+      attempts,
+      function(a) {
+        isTRUE(a$Feasible) &&
+          is.finite(a$LogLik)
+      },
+      logical(1)
+    )
+  ]
+  if (length(feasible_attempts) > 0L) {
+    feasible_attempts <- feasible_attempts[
+      order(
+        vapply(feasible_attempts, function(a) a$LogLik, numeric(1)),
+        decreasing = TRUE
+      )
+    ]
+  }
+  refine_starts <- head(feasible_attempts, 3L)
+  if (!is.null(best)) {
+    refine_starts <- c(list(best), refine_starts)
+  }
+  refine_keys <- vapply(
+    refine_starts,
+    function(a) {
+      paste(signif(a$Parameters, 12), collapse = "_")
+    },
+    character(1)
+  )
+  refine_starts <- refine_starts[!duplicated(refine_keys)]
+  for (a in refine_starts) {
+    run_attempt(
+      p = a$Parameters,
+      method = "nlminb",
+      label = paste0("Polish_", a$Label)
+    )
+  }
+
+  # Keep the best available point for inspection if no attempt converged.
+  if (is.null(best)) {
+    feasible_attempts <- attempts[
+      vapply(
+        attempts,
+        function(a) {
+          isTRUE(a$Feasible) &&
+            is.finite(a$LogLik)
+        },
+        logical(1)
+      )
+    ]
+    if (length(feasible_attempts) > 0L) {
+      best <- feasible_attempts[[
+        which.max(vapply(feasible_attempts, function(a) a$LogLik, numeric(1)))
+      ]]
+    } else {
+      i <- which.max(starting_ll)
+      best <- list(
+        Parameters = starts[[i]]$Parameters,
+        LogLik = starting_ll[i],
+        Method = "FeasibleStartOnly",
+        Convergence = 999L,
+        Valid = FALSE
+      )
+    }
+  }
+
+  p <- best$Parameters
+  a <- evaluate(p)
+  stopifnot(isTRUE(a$Valid))
+  R <- a$R
+  nu <- a$Nu
+  ll <- a$LogLik
+  dimnames(R) <- list(colnames(U), colnames(U))
+
+  matrix_check <- validate_correlation(R)
+
+  # Check the implementation against the mvtnorm densities.
+  reference_density <- reference_logdensity(U, family, R, nu)
+  density_error <- max_abs_difference(a$LogDensity, reference_density)
+
+  reconstructed <- parameter_to_correlation(p[seq_len(k_correlation)], d)
+  reconstruction_error <- max_abs_difference(R, reconstructed)
+
+  # Compare the final likelihood with all feasible starts and returned values.
+  feasible_satisfied <- ll >= best_feasible_ll - settings$LikelihoodTolerance
+
+  relative_boundary <- pmin(
+    (p - lower) / (upper - lower),
+    (upper - p) / (upper - lower)
+  ) <= settings$BoundaryTolerance
+  correlation_boundary <- any(relative_boundary[seq_len(k_correlation)])
+  nu_lower_boundary <- if (family == "StudentT") {
+    (nu - settings$DegreesOfFreedomBounds[1]) /
+      diff(settings$DegreesOfFreedomBounds) <= settings$BoundaryTolerance
+  } else {
+    FALSE
+  }
+  nu_upper_boundary <- if (family == "StudentT") {
+    (settings$DegreesOfFreedomBounds[2] - nu) /
+      diff(settings$DegreesOfFreedomBounds) <= settings$BoundaryTolerance
+  } else {
+    FALSE
+  }
+
+  # Require convergence, a valid matrix and agreement with the reference density.
+  valid <- isTRUE(a$Valid) &&
+    isTRUE(matrix_check$Valid) &&
+    best$Convergence == 0L && isTRUE(best$Valid) &&
+    feasible_satisfied && all(is.finite(reference_density)) &&
+    density_error <= settings$DensityTolerance &&
+    reconstruction_error <= settings$MatrixTolerance &&
+    abs(ll - sum(reference_density)) <= settings$LikelihoodTolerance
+
+  sm <- data.frame(
+    Framework = row$Framework,
+    PH = row$PH,
+    Family = family,
+    FamilyCode = row$FamilyCode,
+    ModelID = row$ModelID,
+    Observations = n,
+    Dimension = d,
+    K = k,
+    LogLik = ll,
+    AIC = -2 * ll + 2 * k,
+    BIC = -2 * ll + log(n) * k,
+    Nu = nu,
+    Valid = valid,
+    Method = best$Method,
+    Convergence = best$Convergence,
+    Attempts = length(attempts),
+    SuccessfulAttempts = sum(
+      vapply(attempts, function(x) isTRUE(x$Valid), logical(1))
+    ),
+    Refined = length(refine_starts) > 0L,
+    BestFeasibleLL = best_feasible_ll,
+    FeasibleLikelihoodSatisfied = feasible_satisfied,
+    CorrelationBoundary = correlation_boundary,
+    NuLowerBoundary = nu_lower_boundary,
+    NuUpperBoundary = nu_upper_boundary,
+    AnyBoundary = any(relative_boundary),
+    MinimumEigenvalue = matrix_check$MinimumEigenvalue,
+    ConditionNumber = matrix_check$ConditionNumber,
+    MaximumAbsoluteCorrelation = matrix_check$MaximumAbsoluteCorrelation,
+    LogDeterminant = matrix_check$LogDeterminant,
+    MaximumDensityError = density_error,
+    MatrixReconstructionError = reconstruction_error,
+    RuntimeSeconds = as.numeric(difftime(Sys.time(), started, units = "secs"))
+  )
+  list(
+    Summary = sm,
+    Parameters = p,
+    R = R,
+    Nu = nu,
+    LogDensity = a$LogDensity,
+    Attempts = attempts,
+    Lower = lower,
+    Upper = upper
+  )
+}
+
+
+################################################################################
+# 6. ESTIMATION CHECKPOINTS
+################################################################################
+
+################################################################################
+# 6.1 Estimation Settings and Source Files
+################################################################################
+
+# Only reuse estimates when the inputs, settings and functions match.
+manifest <- list(
+  SourceMD5 = source_hashes,
+  Settings = settings,
+  CandidateGrid = candidate_grid,
+  Zones = zones,
+  Dates = expected_dates,
+  RVersion = R.version.string,
+  MvtnormVersion = as.character(packageVersion("mvtnorm")),
+  Functions = lapply(
+    list(
+      validate_dates,
+      parameter_to_correlation,
+      correlation_to_parameter,
+      validate_correlation,
+      regularize_start,
+      logdensity_gaussian_z,
+      logdensity_gaussian,
+      logdensity_student,
+      copula_logdensity,
+      reference_logdensity,
+      construct_starts,
+      fit_multivariate
+    ),
+    deparse
+  )
+)
+
+if (file.exists(manifest_path)) {
+  old_manifest <- readRDS(manifest_path)
+  if (!identical(old_manifest, manifest)) {
+    stop(
+      "Existing Script 07 manifest is incompatible with ",
+      "the current estimation configuration. ",
+      "Existing candidate checkpoints preserved."
+    )
+  }
+  cat("\nCompatible estimation manifest recovered.\n")
+} else {
+  existing_candidates <- list.files(cache_dir, pattern = "\\.rds$")
+  stopifnot(length(existing_candidates) == 0L)
+  save_safe(manifest, manifest_path)
+}
+
+manifest_hash <- md5(manifest_path)
+cat("Estimation manifest MD5:", manifest_hash, "\n")
+
+################################################################################
+# 6.2 Estimate or Recover a Candidate
+################################################################################
+
+# Check the signature, likelihood and correlation matrix before reusing a fit.
+run_candidate <- function(row, U, gaussian_fit = NULL) {
+  id <- row$ModelID
+  path <- file.path(cache_dir, paste0(id, ".rds"))
+  signature <- list(
+    Manifest = manifest_hash,
+    ModelID = id,
+    GaussianStart = if (is.null(gaussian_fit)) {
+      NULL
+    } else {
+      gaussian_fit$Parameters
+    }
+  )
+  old <- read_safe(path)
+  if (!is.null(old)) {
+    compatible <- identical(old$Signature, signature) &&
+      isTRUE(old$Result$Summary$Valid)
+    if (compatible) {
+      fit <- old$Result
+      reconstructed_ll <- sum(copula_logdensity(U, row$Family, fit$R, fit$Nu))
+      if (
+        abs(reconstructed_ll - fit$Summary$LogLik) <= settings$LikelihoodTolerance &&
+        isTRUE(validate_correlation(fit$R)$Valid)
+      ) {
+        return(list(Fit = fit, Recovered = TRUE))
+      }
+    }
+  }
+  fit <- fit_multivariate(row, U, gaussian_fit)
+  save_safe(list(Signature = signature, Result = fit), path)
+  list(Fit = fit, Recovered = FALSE)
+}
+
+################################################################################
+# 6.3 Estimation by Hour and Marginal Model
+################################################################################
+
+estimation_started <- Sys.time()
+multivariate_fits <- setNames(
+  vector("list", nrow(candidate_grid)),
+  candidate_grid$ModelID
+)
+recovery_status <- logical(nrow(candidate_grid))
+
+for (i in seq_len(nrow(candidate_grid))) {
+  row <- candidate_grid[i, , drop = FALSE]
+  U <- Ulist[[row$Framework]][[sprintf("PH%02d", row$PH)]]
+
+  # Include the Gaussian estimate among the Student-t starting matrices.
+  gaussian_fit <- NULL
+  if (row$Family == "StudentT") {
+    gaussian_id <- sprintf("%s_PH%02d_MV_F01", row$Framework, row$PH)
+    gaussian_fit <- multivariate_fits[[gaussian_id]]
+    stopifnot(!is.null(gaussian_fit), isTRUE(gaussian_fit$Summary$Valid))
+  }
+  result <- run_candidate(row, U, gaussian_fit)
+  fit <- result$Fit
+  multivariate_fits[[row$ModelID]] <- fit
+  recovery_status[i] <- result$Recovered
+  sm <- fit$Summary
+  elapsed <- as.numeric(difftime(Sys.time(), estimation_started, units = "secs"))
+  cat(
+    sprintf(
+      paste0(
+        "[%03d/%03d] %s | PH%02d | %s | ",
+        "LL %.6f | BIC %.6f | ",
+        "Valid %s | %s | Elapsed %.2f min\n"
+      ),
+      i,
+      nrow(candidate_grid),
+      row$Framework,
+      row$PH,
+      row$Family,
+      sm$LogLik,
+      sm$BIC,
+      sm$Valid,
+      if (result$Recovered) {
+        "Recovered"
+      } else {
+        "Estimated"
+      },
+      elapsed / 60
+    )
+  )
+  flush.console()
+
+  # Write the partial results before stopping on an unresolved model.
+  if (!isTRUE(sm$Valid)) {
+    completed <- Filter(Negate(is.null), multivariate_fits)
+    partial_results <- combine_rows(lapply(completed, function(f) f$Summary))
+    write_table(partial_results, "06_PartialMultivariateResults")
+    write_table(
+      subset(partial_results, !Valid),
+      "07_UnresolvedMultivariateCandidates"
+    )
+    stop(
+      "Unresolved multivariate candidate: ",
+      row$ModelID,
+      ". Successful candidate checkpoints preserved."
+    )
+  }
+}
+
+multivariate_results <- combine_rows(lapply(multivariate_fits, function(f) f$Summary))
+multivariate_results$RecoveredFromCheckpoint <- recovery_status
+
+stopifnot(
+  nrow(multivariate_results) == 144L,
+  !anyDuplicated(multivariate_results$ModelID),
+  all(multivariate_results$Valid)
+)
+write_table(multivariate_results, "08_MultivariateCandidateResults")
+
+################################################################################
+# 6.4 Optimisation Attempts
+################################################################################
+
+optimization_attempts <- list()
+attempt_counter <- 0L
+
+for (id in names(multivariate_fits)) {
+  fit <- multivariate_fits[[id]]
+  if (length(fit$Attempts) == 0L) {
+    next
+  }
+  for (j in seq_along(fit$Attempts)) {
+    a <- fit$Attempts[[j]]
+    attempt_counter <- attempt_counter + 1L
+    optimization_attempts[[attempt_counter]] <-
+      data.frame(
+        ModelID = id,
+        Framework = fit$Summary$Framework,
+        PH = fit$Summary$PH,
+        Family = fit$Summary$Family,
+        Attempt = j,
+        Method = a$Method,
+        StartingLabel = a$Label,
+        StartLL = a$StartLL,
+        LogLik = a$LogLik,
+        Convergence = a$Convergence,
+        Feasible = isTRUE(a$Feasible),
+        Valid = a$Valid,
+        Parameters = paste(signif(a$Parameters, 12), collapse = "; "),
+        Warnings = a$Warnings
+      )
+  }
+}
+
+optimization_attempts <- combine_rows(optimization_attempts)
+stopifnot(nrow(optimization_attempts) == sum(multivariate_results$Attempts))
+write_table(optimization_attempts, "09_MultivariateOptimizationAttempts")
+
+
+################################################################################
+# 7. NUMERICAL VALIDATION
+################################################################################
+
+################################################################################
+# 7.1 Likelihoods and Correlation Matrices
+################################################################################
+
+likelihood_audit <- list()
+matrix_audit <- list()
+counter <- 0L
+
+for (id in names(multivariate_fits)) {
+  fit <- multivariate_fits[[id]]
+  sm <- fit$Summary
+  U <- Ulist[[sm$Framework]][[sprintf("PH%02d", sm$PH)]]
+  density <- copula_logdensity(U, sm$Family, fit$R, fit$Nu)
+  reference_density <- reference_logdensity(U, sm$Family, fit$R, fit$Nu)
+  ll <- sum(density)
+  reference_ll <- sum(reference_density)
+  reconstructed_aic <- -2 * ll + 2 * sm$K
+  reconstructed_bic <- -2 * ll + log(nrow(U)) * sm$K
+  counter <- counter + 1L
+  likelihood_audit[[counter]] <-
+    data.frame(
+      ModelID = id,
+      Framework = sm$Framework,
+      PH = sm$PH,
+      Family = sm$Family,
+      StoredLogLik = sm$LogLik,
+      ReconstructedLogLik = ll,
+      ReferenceLogLik = reference_ll,
+      LikelihoodError = abs(ll - sm$LogLik),
+      ReferenceLikelihoodError = abs(reference_ll - sm$LogLik),
+      MaximumDensityError = max_abs_difference(density, reference_density),
+      AICError = abs(reconstructed_aic - sm$AIC),
+      BICError = abs(reconstructed_bic - sm$BIC),
+      FeasibleLikelihoodGap = sm$LogLik - sm$BestFeasibleLL
+    )
+  a <- validate_correlation(fit$R)
+  matrix_audit[[counter]] <- data.frame(
+    ModelID = id,
+    Framework = sm$Framework,
+    PH = sm$PH,
+    Family = sm$Family,
+    MinimumEigenvalue = a$MinimumEigenvalue,
+    MaximumEigenvalue = a$MaximumEigenvalue,
+    ConditionNumber = a$ConditionNumber,
+    SymmetryError = a$SymmetryError,
+    DiagonalError = a$DiagonalError,
+    MaximumAbsoluteCorrelation = a$MaximumAbsoluteCorrelation,
+    LogDeterminant = a$LogDeterminant,
+    Valid = a$Valid
+  )
+}
+
+likelihood_audit <- combine_rows(likelihood_audit)
+matrix_audit <- combine_rows(matrix_audit)
+
+likelihood_audit$Valid <-
+  likelihood_audit$LikelihoodError <= settings$LikelihoodTolerance &
+  likelihood_audit$ReferenceLikelihoodError <= settings$LikelihoodTolerance &
+  likelihood_audit$MaximumDensityError <= settings$DensityTolerance &
+  likelihood_audit$AICError <= settings$LikelihoodTolerance &
+  likelihood_audit$BICError <= settings$LikelihoodTolerance &
+  likelihood_audit$FeasibleLikelihoodGap >= -settings$LikelihoodTolerance
+
+write_table(likelihood_audit, "10_MultivariateLikelihoodAudit")
+write_table(matrix_audit, "11_MultivariateMatrixAudit")
+stopifnot(all(likelihood_audit$Valid), all(matrix_audit$Valid))
+
+cat(
+  "Maximum reference likelihood discrepancy:",
+  max(likelihood_audit$ReferenceLikelihoodError),
+  "\n"
+)
+cat("Minimum estimated matrix eigenvalue:", min(matrix_audit$MinimumEigenvalue), "\n")
+cat("Maximum matrix condition number:", max(matrix_audit$ConditionNumber), "\n")
+
+################################################################################
+# 7.2 Gaussian Copula and Independence
+################################################################################
+
+# The maximised Gaussian log likelihood must reach at least zero within tolerance.
+gaussian_audit <- subset(multivariate_results, Family == "Gaussian")
+gaussian_audit$IndependenceLogLik <- 0
+gaussian_audit$LikelihoodGain <- gaussian_audit$LogLik
+gaussian_audit$NestingSatisfied <-
+  gaussian_audit$LikelihoodGain >= -settings$LikelihoodTolerance
+
+write_table(gaussian_audit, "12_GaussianIndependenceNesting")
+stopifnot(nrow(gaussian_audit) == 48L, all(gaussian_audit$NestingSatisfied))
+
+################################################################################
+# 7.3 Gaussian and Student-t Model Fit
+################################################################################
+
+elliptical_comparison <- list()
+counter <- 0L
+
+for (framework in frameworks) {
+  for (ph in hours) {
+    g <- subset(
+      multivariate_results,
+      Framework == framework & PH == ph & Family == "Gaussian"
+    )
+    t_fit <- subset(
+      multivariate_results,
+      Framework == framework & PH == ph & Family == "StudentT"
+    )
+    stopifnot(nrow(g) == 1L, nrow(t_fit) == 1L)
+    counter <- counter + 1L
+    elliptical_comparison[[counter]] <-
+      data.frame(
+        Framework = framework,
+        PH = ph,
+        GaussianLogLik = g$LogLik,
+        StudentTLogLik = t_fit$LogLik,
+        StudentTDegreesOfFreedom = t_fit$Nu,
+        StudentTGain = t_fit$LogLik - g$LogLik,
+        GaussianAIC = g$AIC,
+        StudentTAIC = t_fit$AIC,
+        DeltaAIC = g$AIC - t_fit$AIC,
+        GaussianBIC = g$BIC,
+        StudentTBIC = t_fit$BIC,
+        DeltaBIC = g$BIC - t_fit$BIC,
+        GaussianPreferredBIC = g$BIC <= t_fit$BIC
+      )
+  }
+}
+
+elliptical_comparison <- combine_rows(elliptical_comparison)
+write_table(elliptical_comparison, "13_GaussianStudentTComparison")
+
+
+################################################################################
+# 8. MODEL SELECTION
+################################################################################
+
+################################################################################
+# 8.1 Information Criteria and Fixed Families
+################################################################################
+
+# Rank the three families by BIC and AIC. Retain each family separately
+# so later scripts can compare it with the selected model.
+routes <- c("FinalBIC", "FinalAIC", "Gaussian", "StudentT", "Independence")
+selections <- list()
+counter <- 0L
+
+for (framework in frameworks) {
+  for (ph in hours) {
+    candidates <- subset(
+      multivariate_results,
+      Framework == framework & PH == ph & Valid
+    )
+    stopifnot(nrow(candidates) == 3L)
+
+    for (route in routes) {
+      if (route %in% c("FinalBIC", "FinalAIC")) {
+        criterion <- if (route == "FinalBIC") {
+          "BIC"
+        } else {
+          "AIC"
+        }
+
+        # Break ties by the number of parameters, then by family code.
+        ranked <- candidates[
+          order(candidates[[criterion]], candidates$K, candidates$FamilyCode), ,
+          drop = FALSE
+        ]
+        selected <- ranked[1L, , drop = FALSE]
+        gap <- ranked[[criterion]][2L] - ranked[[criterion]][1L]
+        delta <- ranked[[criterion]] - min(ranked[[criterion]])
+        weights <- exp(-0.5 * delta)
+        weights <- weights / sum(weights)
+        selected$Criterion <- criterion
+        selected$CriterionGap <- gap
+        selected$CriterionWeight <- weights[1L]
+      } else {
+        selected <- subset(candidates, Family == route)
+        selected$Criterion <- "FixedFamily"
+        selected$CriterionGap <- NA_real_
+        selected$CriterionWeight <- NA_real_
+      }
+      stopifnot(nrow(selected) == 1L)
+      selected$Route <- route
+      counter <- counter + 1L
+      selections[[counter]] <- selected
+    }
+  }
+}
+
+selections <- combine_rows(selections)
+stopifnot(nrow(selections) == 240L)
+
+################################################################################
+# 8.2 BIC Selection and Family Frequencies
+################################################################################
+
+# The primary specification uses BIC at both estimation stages.
+primary <- subset(selections, Framework == "BIC" & Route == "FinalBIC")
+stopifnot(nrow(primary) == 24L, !anyDuplicated(primary$PH))
+
+write_table(selections, "14_AllMultivariateSelections")
+write_table(primary, "15_PrimaryMultivariateSelections")
+
+selection_frequency <- as.data.frame(
+  table(
+    Framework = factor(selections$Framework, levels = frameworks),
+    Route = factor(selections$Route, levels = routes),
+    Family = factor(selections$Family, levels = candidate_catalogue$Family)
+  )
+)
+names(selection_frequency)[4L] <- "Count"
+write_table(selection_frequency, "16_MultivariateSelectionFrequency")
+
+cat("\nPrimary multivariate model selections:\n")
+print(table(factor(primary$Family, levels = candidate_catalogue$Family)))
+cat("\nSelection by framework and route:\n")
+print(xtabs(Count ~ Framework + Route + Family, data = selection_frequency))
+
+
+################################################################################
+# 9. PAIRWISE DEPENDENCE
+################################################################################
+
+################################################################################
+# 9.1 Limiting Tail Dependence
+################################################################################
+
+# Six zones give 15 distinct pairs within each hourly correlation matrix.
+pair_index <- combn(zones, 2L)
+stopifnot(ncol(pair_index) == 15L)
+
+# The elliptical families have equal lower and upper tail coefficients.
+elliptical_tail <- function(family, rho, nu = NA_real_) {
+  if (family %in% c("Independence", "Gaussian")) {
+    return(c(LL = 0, UU = 0, LU = 0, UL = 0))
+  }
+
+  same_tail <- 2 * pt(-sqrt((nu + 1) * (1 - rho) / (1 + rho)), df = nu + 1)
+
+  # Reflect one variable to switch from same-tail to opposite-tail events.
+  opposite_tail <- 2 * pt(-sqrt((nu + 1) * (1 + rho) / (1 - rho)), df = nu + 1)
+  c(LL = same_tail, UU = same_tail, LU = opposite_tail, UL = opposite_tail)
+}
+
+################################################################################
+# 9.2 Implied Correlations and Kendall's Tau
+################################################################################
+
+pairwise_dependence <- list()
+counter <- 0L
+
+for (id in names(multivariate_fits)) {
+  fit <- multivariate_fits[[id]]
+  sm <- fit$Summary
+  U <- Ulist[[sm$Framework]][[sprintf("PH%02d", sm$PH)]]
+
+  # Compare the fitted and empirical Kendall's tau for each of the 15 pairs.
+  empirical_tau_matrix <- cor(U, method = "kendall")
+  for (j in seq_len(ncol(pair_index))) {
+    zone_a <- pair_index[1L, j]
+    zone_b <- pair_index[2L, j]
+    rho <- fit$R[zone_a, zone_b]
+    # Rho refers to the latent variables in the copula.
+    tau <- 2 / pi * asin(rho)
+    empirical_tau <- empirical_tau_matrix[zone_a, zone_b]
+    tails <- elliptical_tail(sm$Family, rho, fit$Nu)
+    counter <- counter + 1L
+    pairwise_dependence[[counter]] <-
+      data.frame(
+        ModelID = id,
+        Framework = sm$Framework,
+        PH = sm$PH,
+        Family = sm$Family,
+        Zone_A = zone_a,
+        Zone_B = zone_b,
+        Pair = paste(zone_a, zone_b, sep = "-"),
+        Rho = rho,
+        Nu = fit$Nu,
+        KendallTau = tau,
+        EmpiricalTau = empirical_tau,
+        TauError = tau - empirical_tau,
+        LambdaLL = unname(tails["LL"]),
+        LambdaUU = unname(tails["UU"]),
+        LambdaLU = unname(tails["LU"]),
+        LambdaUL = unname(tails["UL"])
+      )
+  }
+}
+
+pairwise_dependence <- combine_rows(pairwise_dependence)
+tail_matrix <- as.matrix(
+  pairwise_dependence[c("LambdaLL", "LambdaUU", "LambdaLU", "LambdaUL")]
+)
+
+stopifnot(
+  nrow(pairwise_dependence) == 2160L,
+  all(abs(pairwise_dependence$Rho) < 1),
+  all(abs(pairwise_dependence$KendallTau) <= 1),
+  all(is.finite(tail_matrix)),
+  all(tail_matrix >= 0),
+  all(tail_matrix <= 1)
+)
+
+write_table(pairwise_dependence, "17_AllMultivariatePairwiseDependence")
+
+primary_pairwise <- subset(pairwise_dependence, ModelID %in% primary$ModelID)
+stopifnot(nrow(primary_pairwise) == 360L)
+write_table(primary_pairwise, "18_PrimaryMultivariatePairwiseDependence")
+
+################################################################################
+# 9.3 Average Dependence by Market Pair
+################################################################################
+
+primary_dependence_summary <- aggregate(
+  cbind(
+    Rho,
+    KendallTau,
+    EmpiricalTau,
+    LambdaLL,
+    LambdaUU,
+    LambdaLU,
+    LambdaUL
+  ) ~ Zone_A + Zone_B + Pair,
+  data = primary_pairwise,
+  FUN = mean
+)
+
+write_table(primary_dependence_summary, "19_PrimaryMultivariateDependenceSummary")
+cat("\nAverage implied pairwise dependence:\n")
+print(primary_dependence_summary, row.names = FALSE)
+
+################################################################################
+# 9.4 Extracting the Five Local-DE Pairs
+################################################################################
+
+# Take the two relevant rows and columns of R. Each Student-t pair
+# inherits the degrees of freedom of the six-market copula.
+extracted_margins <- list()
+counter <- 0L
+
+for (id in names(multivariate_fits)) {
+  fit <- multivariate_fits[[id]]
+  sm <- fit$Summary
+  U <- Ulist[[sm$Framework]][[sprintf("PH%02d", sm$PH)]]
+  for (zone in local_zones) {
+    market_order <- c(zone, reference_zone)
+    U_pair <- U[, market_order, drop = FALSE]
+    R_pair <- fit$R[market_order, market_order, drop = FALSE]
+    density <- copula_logdensity(U_pair, sm$Family, R_pair, fit$Nu)
+    reference_density <- reference_logdensity(U_pair, sm$Family, R_pair, fit$Nu)
+    density_error <- max_abs_difference(density, reference_density)
+    stopifnot(
+      all(is.finite(density)),
+      all(is.finite(reference_density)),
+      density_error <= settings$DensityTolerance
+    )
+    rho <- R_pair[1L, 2L]
+    tails <- elliptical_tail(sm$Family, rho, fit$Nu)
+    pair_id <- sprintf("%s_DE_PH%02d", zone, sm$PH)
+    counter <- counter + 1L
+    extracted_margins[[counter]] <-
+      data.frame(
+        Framework = sm$Framework,
+        ModelID = id,
+        Family = sm$Family,
+        FamilyCode = sm$FamilyCode,
+        PairID = pair_id,
+        Pair = paste(zone, reference_zone, sep = "-"),
+        Zone = zone,
+        ReferenceZone = reference_zone,
+        PH = sm$PH,
+        Observations = nrow(U_pair),
+        Rho = rho,
+        Nu = fit$Nu,
+        KendallTau = 2 / pi * asin(rho),
+        LambdaLL = unname(tails["LL"]),
+        LambdaUU = unname(tails["UU"]),
+        LambdaLU = unname(tails["LU"]),
+        LambdaUL = unname(tails["UL"]),
+        BivariateLogLik = sum(density),
+        MeanBivariateLogScore = mean(density),
+        MaximumDensityError = density_error
+      )
+  }
+}
+
+extracted_margins <- combine_rows(extracted_margins)
+stopifnot(nrow(extracted_margins) == 720L)
+write_table(extracted_margins, "20_ExtractedGermanyCentredMargins")
+
+################################################################################
+# 9.5 Local-DE Pairs under Each Selection Rule
+################################################################################
+
+route_margins <- merge(
+  selections[c("Framework", "PH", "ModelID", "Route")],
+  extracted_margins,
+  by = c("Framework", "PH", "ModelID"),
+  all.x = TRUE,
+  sort = FALSE
+)
+
+stopifnot(nrow(route_margins) == 1200L, !anyNA(route_margins$BivariateLogLik))
+
+primary_extracted <- subset(route_margins, Framework == "BIC" & Route == "FinalBIC")
+stopifnot(nrow(primary_extracted) == 120L, !anyDuplicated(primary_extracted$PairID))
+
+write_table(route_margins, "21_MultivariateRouteMargins")
+write_table(primary_extracted, "22_PrimaryMultivariateGermanyMargins")
+
+
+################################################################################
+# 10. COMPARISON WITH BIVARIATE COPULAS
+################################################################################
+
+################################################################################
+# 10.1 Matched Static Families
+################################################################################
+
+# Evaluate both models on the same two PIT columns. The full six-market
+# log likelihood is on a different scale and is excluded here.
+bivariate_candidates <- static_checkpoint$CandidateResults
+bivariate_elliptical <- subset(
+  bivariate_candidates,
+  FamilyCode %in% c(0L, 1L, 2L) &
+    Valid
+)
+stopifnot(nrow(bivariate_elliptical) == 720L)
+
+matched_elliptical <- merge(
+  extracted_margins,
+  bivariate_elliptical[
+    c("Framework", "PairID", "FamilyCode", "ModelID", "LogLik", "Par", "Par2")
+  ],
+  by = c("Framework", "PairID", "FamilyCode"),
+  suffixes = c("_Multivariate", "_Bivariate"),
+  all.x = TRUE,
+  sort = FALSE
+)
+
+stopifnot(nrow(matched_elliptical) == 720L, !anyNA(matched_elliptical$LogLik))
+matched_elliptical$BivariateMinusMultivariate <-
+  matched_elliptical$LogLik - matched_elliptical$BivariateLogLik
+
+# Check that the extracted parameters lie within the bounds used in Script 05.
+matched_elliptical$WithinBivariateSupport <-
+  matched_elliptical$FamilyCode == 0L |
+  (
+    abs(matched_elliptical$Rho) <= 0.995 + 1e-10 &
+      (
+        matched_elliptical$FamilyCode == 1L |
+          (
+            matched_elliptical$Nu >= 2.01 - 1e-10 &
+              matched_elliptical$Nu <= 30 + 1e-10
+          )
+      )
+  )
+stopifnot(!anyNA(matched_elliptical$WithinBivariateSupport))
+
+# Within those bounds, a separately fitted pair should do at least as well
+# as its extracted counterpart when both use the same family.
+matched_elliptical$DominanceViolation <-
+  matched_elliptical$WithinBivariateSupport &
+  matched_elliptical$BivariateMinusMultivariate < -settings$LikelihoodTolerance
+write_table(matched_elliptical, "23_MatchedBivariateEllipticalComparison")
+
+dominance_flags <- subset(matched_elliptical, DominanceViolation)
+write_table(dominance_flags, "24_MatchedBivariateDominanceFlags")
+cat(
+  "\nExtracted margins outside original bivariate support:",
+  sum(!matched_elliptical$WithinBivariateSupport),
+  "\n"
+)
+cat("Matched bivariate likelihood dominance flags:", nrow(dominance_flags), "\n")
+
+################################################################################
+# 10.2 Selected Bivariate Models
+################################################################################
+
+# Script 06 selects across static and GAS copulas. These likelihood gains
+# measure in-sample fit and may include a change of family.
+bivariate_primary_all <- subset(dynamic_checkpoint$AllSelections, Route == "FinalBIC")
+stopifnot(nrow(bivariate_primary_all) == 240L)
+multivariate_final_all <- subset(route_margins, Route == "FinalBIC")
+
+final_comparison <- merge(
+  multivariate_final_all,
+  bivariate_primary_all[
+    c("Framework", "PairID", "ModelID", "Family", "Type", "LogLik")
+  ],
+  by = c("Framework", "PairID"),
+  suffixes = c("_Multivariate", "_Bivariate"),
+  all.x = TRUE,
+  sort = FALSE
+)
+
+stopifnot(nrow(final_comparison) == 240L, !anyNA(final_comparison$LogLik))
+final_comparison$BivariateLikelihoodGain <-
+  final_comparison$LogLik - final_comparison$BivariateLogLik
+final_comparison$MeanLogScoreDifference <-
+  final_comparison$BivariateLikelihoodGain / final_comparison$Observations
+write_table(final_comparison, "25_FinalBivariateMultivariateComparison")
+
+primary_final_comparison <- subset(final_comparison, Framework == "BIC")
+stopifnot(nrow(primary_final_comparison) == 120L)
+
+comparison_summary <- aggregate(
+  cbind(
+    BivariateLogLik,
+    LogLik,
+    BivariateLikelihoodGain,
+    MeanLogScoreDifference
+  ) ~ Framework + Pair,
+  data = final_comparison,
+  FUN = mean
+)
+
+write_table(comparison_summary, "26_BivariateMultivariateComparisonSummary")
+cat("\nComparable bivariate likelihood results:\n")
+print(comparison_summary, row.names = FALSE)
+
+
+################################################################################
+# 11. JOINT TAIL PROBABILITIES
+################################################################################
+
+################################################################################
+# 11.1 Integration of the Conditional Distribution
+################################################################################
+
+# Integrate the conditional probability of a low second value over the
+# first variable up to its q-quantile. The result is a joint probability.
+joint_lower_probability <- function(q, family, rho, nu = NA_real_) {
+  if (family == "Independence") {
+    return(q^2)
+  }
+  if (family == "Gaussian") {
+    a <- qnorm(q)
+    integrand <- function(x) {
+      dnorm(x) * pnorm((a - rho * x) / sqrt(1 - rho^2))
+    }
+  } else if (family == "StudentT") {
+    a <- qt(q, df = nu)
+    integrand <- function(x) {
+      conditional_scale <- sqrt((nu + x^2) / (nu + 1) * (1 - rho^2))
+      dt(x, df = nu) * pt((a - rho * x) / conditional_scale, df = nu + 1)
+    }
+  } else {
+    stop("Unknown copula family.")
+  }
+  result <- integrate(
+    integrand,
+    lower = -Inf,
+    upper = a,
+    subdivisions = 1000L,
+    rel.tol = 1e-8,
+    abs.tol = 1e-11,
+    stop.on.error = TRUE
+  )
+  p <- result$value
+  stopifnot(
+    is.finite(p),
+    p >= -1e-10,
+    p <= q + 1e-10
+  )
+  pmax(0, pmin(q, p))
+}
+
+################################################################################
+# 11.2 Gaussian Independence Check
+################################################################################
+
+for (q in c(0.05, 0.10)) {
+  p <- joint_lower_probability(q, "Gaussian", rho = 0)
+  stopifnot(abs(p - q^2) <= 1e-8)
+}
+
+################################################################################
+# 11.3 Joint Events at the 5% and 10% Thresholds
+################################################################################
+
+# Table 27 stores joint probabilities. Dividing a fitted probability by q
+# gives the conditional probability of the second event given the first.
+finite_tail_results <- list()
+counter <- 0L
+
+for (i in seq_len(nrow(primary_pairwise))) {
+  row <- primary_pairwise[i, , drop = FALSE]
+  U <- Ulist[[row$Framework]][[sprintf("PH%02d", row$PH)]]
+  u <- U[, row$Zone_A]
+  v <- U[, row$Zone_B]
+  for (q in c(0.05, 0.10)) {
+    model_same <- joint_lower_probability(q, row$Family, row$Rho, row$Nu)
+    model_opposite <- joint_lower_probability(q, row$Family, -row$Rho, row$Nu)
+    empirical <- c(
+      LL = mean(u <= q & v <= q),
+      UU = mean(u > 1 - q & v > 1 - q),
+      LU = mean(u <= q & v > 1 - q),
+      UL = mean(u > 1 - q & v <= q)
+    )
+    model <- c(
+      LL = model_same,
+      UU = model_same,
+      LU = model_opposite,
+      UL = model_opposite
+    )
+    counter <- counter + 1L
+    finite_tail_results[[counter]] <-
+      data.frame(
+        ModelID = row$ModelID,
+        PH = row$PH,
+        Family = row$Family,
+        Pair = row$Pair,
+        Zone_A = row$Zone_A,
+        Zone_B = row$Zone_B,
+        Threshold = q,
+        Tail = names(model),
+        EmpiricalProbability = unname(empirical),
+        ModelProbability = unname(model),
+        IndependenceProbability = q^2,
+        ProbabilityError = unname(model) - unname(empirical),
+        ModelRelativeToIndependence = unname(model) / q^2
+      )
+  }
+}
+
+finite_tail_results <- combine_rows(finite_tail_results)
+stopifnot(
+  nrow(finite_tail_results) == 2880L,
+  all(is.finite(finite_tail_results$ModelProbability)),
+  all(finite_tail_results$ModelProbability >= 0),
+  all(finite_tail_results$ModelProbability <= finite_tail_results$Threshold + 1e-10)
+)
+write_table(finite_tail_results, "27_PrimaryMultivariateFiniteTailResults")
+
+finite_tail_summary <- aggregate(
+  cbind(
+    EmpiricalProbability,
+    ModelProbability,
+    ProbabilityError,
+    ModelRelativeToIndependence
+  ) ~ Pair + Threshold + Tail,
+  data = finite_tail_results,
+  FUN = mean
+)
+
+write_table(finite_tail_summary, "28_PrimaryMultivariateFiniteTailSummary")
+
+
+################################################################################
+# 12. SENSITIVITY AND FIGURES
+################################################################################
+
+################################################################################
+# 12.1 Marginal Model Selection
+################################################################################
+
+# Change the marginal criterion to AIC and retain BIC for the copula.
+aic_marginal_primary <- subset(selections, Framework == "AIC" & Route == "FinalBIC")
+aic_marginal_primary <- aic_marginal_primary[
+  match(primary$PH, aic_marginal_primary$PH), ,
+  drop = FALSE
+]
+stopifnot(
+  nrow(aic_marginal_primary) == 24L,
+  all(primary$PH == aic_marginal_primary$PH)
+)
+
+marginal_sensitivity <- data.frame(
+  PH = primary$PH,
+  BICMarginalFamily = primary$Family,
+  AICMarginalFamily = aic_marginal_primary$Family,
+  SameFamily = primary$Family == aic_marginal_primary$Family,
+  BICMarginalNu = primary$Nu,
+  AICMarginalNu = aic_marginal_primary$Nu,
+  BICMarginalCriterionGap = primary$CriterionGap,
+  AICMarginalCriterionGap = aic_marginal_primary$CriterionGap
+)
+write_table(marginal_sensitivity, "29_MultivariateMarginalSensitivity")
+
+################################################################################
+# 12.2 Copula Selection
+################################################################################
+
+# Keep the BIC margins and rank the copulas by AIC.
+aic_dependence_primary <- subset(selections, Framework == "BIC" & Route == "FinalAIC")
+aic_dependence_primary <- aic_dependence_primary[
+  match(primary$PH, aic_dependence_primary$PH), ,
+  drop = FALSE
+]
+stopifnot(
+  nrow(aic_dependence_primary) == 24L,
+  all(primary$PH == aic_dependence_primary$PH)
+)
+
+criterion_sensitivity <- data.frame(
+  PH = primary$PH,
+  BICFamily = primary$Family,
+  AICFamily = aic_dependence_primary$Family,
+  SameFamily = primary$Family == aic_dependence_primary$Family
+)
+write_table(criterion_sensitivity, "30_MultivariateCriterionSensitivity")
+
+################################################################################
+# 12.3 Correlation Matrices under Alternative Margins
+################################################################################
+
+matrix_sensitivity <- list()
+counter <- 0L
+
+for (ph in hours) {
+  for (family_code in c(1L, 2L)) {
+    bic_id <- sprintf("BIC_PH%02d_MV_F%02d", ph, family_code)
+    aic_id <- sprintf("AIC_PH%02d_MV_F%02d", ph, family_code)
+    bic_fit <- multivariate_fits[[bic_id]]
+    aic_fit <- multivariate_fits[[aic_id]]
+    difference <- bic_fit$R - aic_fit$R
+    off_diagonal <- difference[upper.tri(difference)]
+    counter <- counter + 1L
+    matrix_sensitivity[[counter]] <-
+      data.frame(
+        PH = ph,
+        Family = bic_fit$Summary$Family,
+        MeanAbsoluteCorrelationDifference = mean(abs(off_diagonal)),
+        MaximumAbsoluteCorrelationDifference = max(abs(off_diagonal)),
+        FrobeniusDistance = sqrt(sum(difference^2)),
+        BICMarginalNu = bic_fit$Nu,
+        AICMarginalNu = aic_fit$Nu
+      )
+  }
+}
+
+matrix_sensitivity <- combine_rows(matrix_sensitivity)
+write_table(matrix_sensitivity, "31_MultivariateMatrixSensitivity")
+
+################################################################################
+# 12.4 Estimation Summary
+################################################################################
+
+family_summary <- aggregate(
+  cbind(
+    Valid,
+    AnyBoundary,
+    CorrelationBoundary,
+    NuLowerBoundary,
+    NuUpperBoundary,
+    Attempts,
+    SuccessfulAttempts
+  ) ~ Framework + Family,
+  data = multivariate_results,
+  FUN = sum
+)
+write_table(family_summary, "32_MultivariateFamilySummary")
+
+student_results <- subset(multivariate_results, Family == "StudentT")
+cat("\nStudent-t degrees-of-freedom estimates:\n")
+print(tapply(student_results$Nu, student_results$Framework, summary))
+
+primary_student <- subset(primary, Family == "StudentT")
+cat("\nPrimary selected Student-t degrees of freedom:\n")
+if (nrow(primary_student) > 0L) {
+  print(summary(primary_student$Nu))
+} else {
+  cat("No Student-t models selected by primary BIC.\n")
+}
+
+cat("\nPrimary parameter boundary models:\n")
+print(
+  subset(
+    primary,
+    AnyBoundary,
+    select = c(PH, Family, Nu, CorrelationBoundary, NuLowerBoundary, NuUpperBoundary)
+  ),
+  row.names = FALSE
+)
+
+cat("\nPrimary model selection gaps:\n")
+print(summary(primary$CriterionGap))
+cat("\nMarginal family agreement:\n")
+print(
+  table(
+    marginal_sensitivity$BICMarginalFamily,
+    marginal_sensitivity$AICMarginalFamily
+  )
+)
+cat("\nDependence criterion agreement:\n")
+print(table(criterion_sensitivity$BICFamily, criterion_sensitivity$AICFamily))
+
+################################################################################
+# 12.5 Figure Settings
+################################################################################
+
+theme_thesis <- theme_minimal(base_size = 12) +
+  theme(
+    panel.grid.minor = element_blank(),
+    plot.title = element_blank(),
+    legend.position = "bottom",
+    axis.title = element_text(size = 11)
+  )
+
+family_colors <- c(
+  Independence = "#B0B0B0",
+  Gaussian = "#4477AA",
+  StudentT = "#228833"
+)
+
+save_figure <- function(plot, filename, width, height) {
+  ggsave(
+    filename = file.path(fig, filename),
+    plot = plot,
+    width = width,
+    height = height,
+    dpi = 300
+  )
+}
+
+################################################################################
+# 12.6 Selected Copula by Delivery Hour
+################################################################################
+
+plot_primary <- primary
+plot_primary$PH <- factor(plot_primary$PH, levels = 1:24)
+plot_primary$Family <- factor(
+  plot_primary$Family,
+  levels = candidate_catalogue$Family
+)
+
+p1 <- ggplot(plot_primary, aes(x = PH, y = 1, fill = Family)) +
+  geom_tile(color = "white", linewidth = 0.4) +
+  scale_fill_manual(values = family_colors, drop = FALSE) +
+  labs(x = "Delivery hour", y = NULL, fill = "Copula family") +
+  theme_thesis +
+  theme(
+    axis.text.y = element_blank(),
+    axis.ticks.y = element_blank(),
+    panel.grid = element_blank()
+  )
+
+save_figure(p1, "01_PrimaryMultivariateFamilyByHour.png", 12, 2.6)
+
+################################################################################
+# 12.7 Student-t Degrees of Freedom
+################################################################################
+
+p2 <- ggplot(student_results, aes(x = PH, y = Nu, color = Framework)) +
+  geom_line(linewidth = 0.8) +
+  geom_point(size = 1.8) +
+  geom_hline(
+    yintercept = settings$DegreesOfFreedomBounds,
+    linetype = "dashed",
+    color = "grey50"
+  ) +
+  scale_x_continuous(breaks = seq(1, 24, by = 2)) +
+  labs(x = "Delivery hour", y = "Degrees of freedom", color = "Marginal framework") +
+  theme_thesis
+
+save_figure(p2, "02_MultivariateStudentTDegreesOfFreedom.png", 10, 5)
+
+################################################################################
+# 12.8 Average Correlation Matrix
+################################################################################
+
+# This average summarises the 24 separate hourly matrices.
+primary_matrices <- lapply(
+  primary$ModelID,
+  function(id) {
+    multivariate_fits[[id]]$R
+  }
+)
+
+average_R <- Reduce("+", primary_matrices) / length(primary_matrices)
+stopifnot(isTRUE(validate_correlation(average_R)$Valid))
+
+average_R_table <- as.data.frame(as.table(average_R))
+names(average_R_table) <- c("Zone_A", "Zone_B", "Rho")
+average_R_table$Zone_A <- factor(average_R_table$Zone_A, levels = rev(zones))
+average_R_table$Zone_B <- factor(average_R_table$Zone_B, levels = zones)
+
+p3 <- ggplot(average_R_table, aes(x = Zone_B, y = Zone_A, fill = Rho)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = sprintf("%.2f", Rho)), size = 3.8) +
+  scale_fill_gradient2(
+    low = "#B2182B",
+    mid = "white",
+    high = "#2166AC",
+    midpoint = 0,
+    limits = c(-1, 1)
+  ) +
+  coord_equal() +
+  labs(x = NULL, y = NULL, fill = "Correlation") +
+  theme_thesis + theme(panel.grid = element_blank())
+
+save_figure(p3, "03_AverageMultivariateCorrelationMatrix.png", 7, 6)
+write_table(
+  data.frame(
+    Zone = rownames(average_R),
+    average_R,
+    check.names = FALSE
+  ),
+  "33_AverageMultivariateCorrelationMatrix"
+)
+
+################################################################################
+# 12.9 Hourly Correlation Matrices
+################################################################################
+
+hourly_matrix_data <- list()
+for (i in seq_len(nrow(primary))) {
+  id <- primary$ModelID[i]
+  R <- multivariate_fits[[id]]$R
+  x <- as.data.frame(as.table(R))
+  names(x) <- c("Zone_A", "Zone_B", "Rho")
+  x$PH <- sprintf("PH%02d", primary$PH[i])
+  hourly_matrix_data[[i]] <- x
+}
+
+hourly_matrix_data <- combine_rows(hourly_matrix_data)
+hourly_matrix_data$Zone_A <- factor(hourly_matrix_data$Zone_A, levels = rev(zones))
+hourly_matrix_data$Zone_B <- factor(hourly_matrix_data$Zone_B, levels = zones)
+
+p4 <- ggplot(hourly_matrix_data, aes(x = Zone_B, y = Zone_A, fill = Rho)) +
+  geom_tile(color = "white", linewidth = 0.15) +
+  facet_wrap(~ PH, ncol = 6) +
+  scale_fill_gradient2(
+    low = "#B2182B",
+    mid = "white",
+    high = "#2166AC",
+    midpoint = 0,
+    limits = c(-1, 1)
+  ) +
+  coord_equal() +
+  labs(x = NULL, y = NULL, fill = "Correlation") +
+  theme_thesis +
+  theme(
+    panel.grid = element_blank(),
+    axis.text = element_text(size = 6),
+    strip.text = element_text(size = 9)
+  )
+
+save_figure(p4, "04_HourlyMultivariateCorrelationMatrices.png", 15, 10)
+
+################################################################################
+# 12.10 Mean Tail Dependence
+################################################################################
+
+tail_plot <- primary_dependence_summary
+tail_plot$Pair <- reorder(tail_plot$Pair, tail_plot$LambdaLL)
+
+p5 <- ggplot(tail_plot, aes(x = Pair, y = LambdaLL)) +
+  geom_col(fill = "#4477AA", width = 0.75) +
+  coord_flip() +
+  labs(x = NULL, y = "Average asymptotic same-tail dependence") +
+  theme_thesis
+
+save_figure(p5, "05_PrimaryMultivariateTailDependence.png", 8, 6)
+
+################################################################################
+# 12.11 Bivariate Likelihood Differences
+################################################################################
+
+p6 <- ggplot(
+  primary_final_comparison,
+  aes(x = PH, y = BivariateLikelihoodGain, color = Pair)
+) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey40") +
+  geom_line(linewidth = 0.7) +
+  geom_point(size = 1.5) +
+  facet_wrap(~ Pair, scales = "free_y") +
+  scale_x_continuous(breaks = seq(1, 24, by = 4)) +
+  labs(x = "Delivery hour", y = "Bivariate minus extracted log-likelihood") +
+  theme_thesis + theme(legend.position = "none")
+
+save_figure(p6, "06_BivariateMultivariateLikelihoodComparison.png", 11, 7)
+
+################################################################################
+# 12.12 BIC Differences by Delivery Hour
+################################################################################
+
+p7 <- ggplot(elliptical_comparison, aes(x = PH, y = DeltaBIC, color = Framework)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey40") +
+  geom_line(linewidth = 0.8) +
+  geom_point(size = 1.7) +
+  labs(
+    x = "Delivery hour",
+    y = "Gaussian BIC minus Student-t BIC",
+    color = "Marginal framework"
+  ) +
+  theme_thesis
+
+save_figure(p7, "07_GaussianStudentTBICComparison.png", 10, 5)
+
+
+################################################################################
+# 13. FINAL CHECKS AND SAVED ESTIMATES
+################################################################################
+
+################################################################################
+# 13.1 Source Files and Candidate Checkpoints
+################################################################################
+
+source_hashes_after <- setNames(md5(source_paths), names(source_paths))
+stopifnot(identical(source_hashes, source_hashes_after))
+
+stopifnot(
+  nrow(multivariate_results) == 144L,
+  sum(multivariate_results$Valid) == 144L,
+  sum(multivariate_results$Family == "Independence") == 48L,
+  sum(multivariate_results$Family == "Gaussian") == 48L,
+  sum(multivariate_results$Family == "StudentT") == 48L,
+  nrow(selections) == 240L,
+  nrow(primary) == 24L,
+  nrow(pairwise_dependence) == 2160L,
+  nrow(primary_pairwise) == 360L,
+  nrow(extracted_margins) == 720L,
+  nrow(primary_extracted) == 120L,
+  nrow(finite_tail_results) == 2880L,
+  all(pit_validation$Valid),
+  all(unit_audit$Valid),
+  all(likelihood_audit$Valid),
+  all(matrix_audit$Valid),
+  all(gaussian_audit$NestingSatisfied)
+)
+
+candidate_files <- file.path(cache_dir, paste0(candidate_grid$ModelID, ".rds"))
+stopifnot(length(candidate_files) == 144L, all(file.exists(candidate_files)))
+stopifnot(all(selections$ModelID %in% names(multivariate_fits)))
+
+candidate_hashes <- data.frame(
+  ModelID = candidate_grid$ModelID,
+  Checkpoint = candidate_files,
+  MD5 = md5(candidate_files)
+)
+write_table(candidate_hashes, "34_MultivariateCandidateChecksums")
+
+################################################################################
+# 13.2 Multivariate Copula Checkpoint
+################################################################################
+
+# Keep the fitted matrices, daily log densities and selection rules for
+# Script 08 diagnostics and Script 10 forecasts.
+checkpoint <- list(
+  CandidateCatalogue = candidate_catalogue,
+  CandidateGrid = candidate_grid,
+  CandidateResults = multivariate_results,
+  MultivariateFits = multivariate_fits,
+  OptimizationAttempts = optimization_attempts,
+  SourceValidation = source_validation,
+  PITValidation = pit_validation,
+  UnitAudit = unit_audit,
+  LikelihoodAudit = likelihood_audit,
+  MatrixAudit = matrix_audit,
+  GaussianIndependenceAudit = gaussian_audit,
+  EllipticalComparison = elliptical_comparison,
+  AllSelections = selections,
+  PrimarySelections = primary,
+  SelectionFrequency = selection_frequency,
+  PairwiseDependence = pairwise_dependence,
+  PrimaryPairwiseDependence = primary_pairwise,
+  DependenceSummary = primary_dependence_summary,
+  ExtractedMargins = extracted_margins,
+  RouteMargins = route_margins,
+  PrimaryExtractedMargins = primary_extracted,
+  MatchedEllipticalComparison = matched_elliptical,
+  BivariateDominanceFlags = dominance_flags,
+  FinalBivariateComparison = final_comparison,
+  ComparisonSummary = comparison_summary,
+  FiniteTailResults = finite_tail_results,
+  FiniteTailSummary = finite_tail_summary,
+  MarginalSensitivity = marginal_sensitivity,
+  CriterionSensitivity = criterion_sensitivity,
+  MatrixSensitivity = matrix_sensitivity,
+  FamilySummary = family_summary,
+  AverageCorrelationMatrix = average_R,
+  CandidateChecksums = candidate_hashes,
+  Settings = settings,
+  Dates = expected_dates,
+  Zones = zones,
+  ReferenceZone = reference_zone,
+  MarginalFrameworks = frameworks,
+  Routes = routes,
+  SourceMD5 = source_hashes,
+  MarginalCheckpointMD5 = source_hashes[["Marginal"]],
+  DirectCheckpointMD5 = source_hashes[["Direct"]],
+  StaticCheckpointMD5 = source_hashes[["Static"]],
+  DynamicCheckpointMD5 = source_hashes[["Dynamic"]],
+  ManifestMD5 = manifest_hash,
+  EstimationCompleted = TRUE,
+  NumericalValidationCompleted = TRUE,
+  CrossModelAuditCompleted = TRUE,
+  CrossModelDominanceFlags = nrow(dominance_flags),
+  OutOfSampleUsed = FALSE,
+  MarginalModelsReestimated = FALSE,
+  BivariateModelsReestimated = FALSE,
+  DynamicMultivariateEstimated = FALSE,
+  VineCopulasEstimated = FALSE
+)
+
+save_safe(checkpoint, checkpoint_path)
+checkpoint_check <- readRDS(checkpoint_path)
+
+stopifnot(
+  isTRUE(checkpoint_check$EstimationCompleted),
+  isTRUE(checkpoint_check$NumericalValidationCompleted),
+  nrow(checkpoint_check$CandidateResults) == 144L,
+  all(checkpoint_check$CandidateResults$Valid),
+  nrow(checkpoint_check$PrimarySelections) == 24L,
+  length(checkpoint_check$MultivariateFits) == 144L,
+  validate_dates(checkpoint_check$Dates, expected_dates)
+)
+checkpoint_hash <- md5(checkpoint_path)
+
+################################################################################
+# 13.3 Completion Record
+################################################################################
+
+runtime <- as.numeric(difftime(Sys.time(), script_started, units = "secs"))
+
+summary07 <- data.frame(
+  Script = "07_StaticMultivariateCopulas",
+  Completed = TRUE,
+  Candidates = nrow(multivariate_results),
+  Valid = sum(multivariate_results$Valid),
+  Invalid = sum(!multivariate_results$Valid),
+  Independence = sum(multivariate_results$Family == "Independence"),
+  Gaussian = sum(multivariate_results$Family == "Gaussian"),
+  StudentT = sum(multivariate_results$Family == "StudentT"),
+  RecoveredCandidates = sum(recovery_status),
+  OptimizationAttempts = nrow(optimization_attempts),
+  SuccessfulOptimizationAttempts = sum(optimization_attempts$Valid),
+  DateValidationFailures = sum(!pit_validation$DateValuesMatch),
+  MatrixValidationFailures = sum(!matrix_audit$Valid),
+  LikelihoodValidationFailures = sum(!likelihood_audit$Valid),
+  GaussianNestingViolations = sum(!gaussian_audit$NestingSatisfied),
+  MaximumReferenceLikelihoodError = max(likelihood_audit$ReferenceLikelihoodError),
+  MinimumEigenvalue = min(matrix_audit$MinimumEigenvalue),
+  MaximumConditionNumber = max(matrix_audit$ConditionNumber),
+  PrimaryIndependence = sum(primary$Family == "Independence"),
+  PrimaryGaussian = sum(primary$Family == "Gaussian"),
+  PrimaryStudentT = sum(primary$Family == "StudentT"),
+  PrimaryBoundaryModels = sum(primary$AnyBoundary),
+  PrimaryNuLowerBoundary = sum(primary$NuLowerBoundary),
+  PrimaryNuUpperBoundary = sum(primary$NuUpperBoundary),
+  PrimaryBICGapBelow2 = sum(primary$CriterionGap < 2),
+  SameMarginalFamily = sum(marginal_sensitivity$SameFamily),
+  SameCriterionFamily = sum(criterion_sensitivity$SameFamily),
+  TotalSelectionRoutes = nrow(selections),
+  PairwiseDependenceRows = nrow(pairwise_dependence),
+  ExtractedMarginRows = nrow(extracted_margins),
+  PrimaryExtractedMargins = nrow(primary_extracted),
+  ExtractedOutsideBivariateSupport = sum(!matched_elliptical$WithinBivariateSupport),
+  BivariateDominanceFlags = nrow(dominance_flags),
+  SourceCheckpointsChanged = FALSE,
+  OutOfSampleUsed = FALSE,
+  RuntimeSeconds = runtime,
+  CheckpointMD5 = checkpoint_hash
+)
+
+write_table(summary07, "35_FinalMultivariateSummary")
+write.csv(summary07, completion, row.names = FALSE)
+
+completion_check <- read.csv(completion)
+stopifnot(
+  isTRUE(completion_check$Completed),
+  identical(as.character(completion_check$CheckpointMD5), md5(checkpoint_path))
+)
+
+################################################################################
+# 13.4 Estimation Summary
+################################################################################
+
+cat("Multivariate candidate models:", nrow(multivariate_results), "/ 144\n")
+cat("Admissible multivariate models:", sum(multivariate_results$Valid), "/ 144\n")
+cat("Unresolved multivariate candidates:", sum(!multivariate_results$Valid), "\n")
+cat("Independence evaluations:", summary07$Independence, "\n")
+cat("Gaussian estimations:", summary07$Gaussian, "\n")
+cat("Student-t estimations:", summary07$StudentT, "\n")
+cat("Total optimisation attempts:", summary07$OptimizationAttempts, "\n")
+cat("Recovered candidate checkpoints:", summary07$RecoveredCandidates, "\n")
+
+cat("Date validation failures:", summary07$DateValidationFailures, "\n")
+cat("Likelihood validation failures:", summary07$LikelihoodValidationFailures, "\n")
+cat("Matrix validation failures:", summary07$MatrixValidationFailures, "\n")
+cat(
+  "Gaussian independence nesting violations:",
+  summary07$GaussianNestingViolations,
+  "\n"
+)
+cat(
+  "Maximum reference likelihood discrepancy:",
+  summary07$MaximumReferenceLikelihoodError,
+  "\n"
+)
+cat("Minimum correlation matrix eigenvalue:", summary07$MinimumEigenvalue, "\n")
+cat(
+  "Maximum correlation matrix condition number:",
+  summary07$MaximumConditionNumber,
+  "\n"
+)
+
+cat("\nPrimary model selection\n")
+cat("Primary independence models:", summary07$PrimaryIndependence, "/ 24\n")
+cat("Primary Gaussian models:", summary07$PrimaryGaussian, "/ 24\n")
+cat("Primary Student-t models:", summary07$PrimaryStudentT, "/ 24\n")
+cat("Primary parameter boundary models:", summary07$PrimaryBoundaryModels, "\n")
+cat("Primary Student-t lower df boundaries:", summary07$PrimaryNuLowerBoundary, "\n")
+cat("Primary Student-t upper df boundaries:", summary07$PrimaryNuUpperBoundary, "\n")
+cat("Primary BIC gaps below 2:", summary07$PrimaryBICGapBelow2, "\n")
+
+cat("\nSensitivity to model selection\n")
+cat(
+  "Identical families across marginal frameworks:",
+  summary07$SameMarginalFamily,
+  "/ 24\n"
+)
+cat(
+  "Identical families across dependence criteria:",
+  summary07$SameCriterionFamily,
+  "/ 24\n"
+)
+cat(
+  "Total multivariate model selection routes:",
+  summary07$TotalSelectionRoutes,
+  "/ 240\n"
+)
+
+cat("\nImplied bivariate copulas\n")
+cat(
+  "All implied pairwise dependence relationships:",
+  summary07$PairwiseDependenceRows,
+  "/ 2160\n"
+)
+cat(
+  "All extracted Germany-centred margins:",
+  summary07$ExtractedMarginRows,
+  "/ 720\n"
+)
+cat(
+  "Primary extracted Germany-centred margins:",
+  summary07$PrimaryExtractedMargins,
+  "/ 120\n"
+)
+cat(
+  "Extracted margins outside bivariate support:",
+  summary07$ExtractedOutsideBivariateSupport,
+  "\n"
+)
+cat(
+  "Matched bivariate likelihood dominance flags:",
+  summary07$BivariateDominanceFlags,
+  "\n"
+)
+
+cat("\nRuntime seconds:", round(runtime, 2), "\n")
+
+cat("\nResult directory:", out, "\n")
+cat("Final checkpoint:", checkpoint_path, "\n")
+cat("Completion record:", completion, "\n")
+
+
+################################################################################
+# 14. SUPPLEMENTARY RESULTS
+################################################################################
+
+################################################################################
+# 14.1 Saved Estimates and Completion Record
+################################################################################
+
+# For a separate review, run Section 1.1 first. This section reads the
+# completed estimates and writes tables 36-51 without fitting new models.
+review_started <- Sys.time()
+tab <- paste0("04_Results/07_StaticMultivariateCopulas/", "Tables")
+review_checkpoint_path <- paste0(
+  "06_Checkpoints/07_StaticMultivariateCopulas/",
+  "StaticMultivariateCopulaCheckpoint.rds"
+)
+review_completion_path <- paste0(
+  "07_Logs/",
+  "07_StaticMultivariateCopulas_Completed.csv"
+)
+
+stopifnot(file.exists(review_checkpoint_path), file.exists(review_completion_path))
+review_md5_before <- unname(tools::md5sum(review_checkpoint_path))
+review_completion <- read.csv(review_completion_path)
+stopifnot(
+  isTRUE(review_completion$Completed),
+  identical(as.character(review_completion$CheckpointMD5), review_md5_before)
+)
+
+review_checkpoint <- readRDS(review_checkpoint_path)
+stopifnot(
+  isTRUE(review_checkpoint$EstimationCompleted),
+  isTRUE(review_checkpoint$NumericalValidationCompleted),
+  nrow(review_checkpoint$CandidateResults) == 144L,
+  all(review_checkpoint$CandidateResults$Valid),
+  nrow(review_checkpoint$PrimarySelections) == 24L,
+  nrow(review_checkpoint$AllSelections) == 240L,
+  identical(review_checkpoint$OutOfSampleUsed, FALSE)
+)
+
+multivariate_results <- review_checkpoint$CandidateResults
+primary <- review_checkpoint$PrimarySelections
+selections <- review_checkpoint$AllSelections
+elliptical_comparison <- review_checkpoint$EllipticalComparison
+primary_pairwise <- review_checkpoint$PrimaryPairwiseDependence
+primary_extracted <- review_checkpoint$PrimaryExtractedMargins
+dependence_summary <- review_checkpoint$DependenceSummary
+matrix_sensitivity <- review_checkpoint$MatrixSensitivity
+finite_tail_results <- review_checkpoint$FiniteTailResults
+matched_elliptical <- review_checkpoint$MatchedEllipticalComparison
+final_comparison <- review_checkpoint$FinalBivariateComparison
+matrix_audit <- review_checkpoint$MatrixAudit
+marginal_sensitivity <- review_checkpoint$MarginalSensitivity
+criterion_sensitivity <- review_checkpoint$CriterionSensitivity
+
+write_review <- function(x, nm) {
+  write.csv(x, file.path(tab, paste0(nm, ".csv")), row.names = FALSE)
+}
+
+################################################################################
+# 14.2 Model Selection by Delivery Hour
+################################################################################
+
+selection_review <- as.data.frame(
+  table(
+    Framework = factor(selections$Framework, levels = c("BIC", "AIC")),
+    Route = selections$Route,
+    Family = factor(
+      selections$Family,
+      levels = c("Independence", "Gaussian", "StudentT")
+    )
+  )
+)
+names(selection_review)[4] <- "Count"
+selection_review$Share <- selection_review$Count / 24
+print(selection_review, row.names = FALSE)
+
+cat("\nPrimary hourly multivariate selections:\n")
+print(
+  primary[
+    c("PH", "Family", "LogLik", "AIC", "BIC", "Nu", "CriterionGap", "CriterionWeight")
+  ],
+  row.names = FALSE
+)
+write_review(selection_review, "36_SupplementaryMultivariateSelections")
+
+################################################################################
+# 14.3 Student-t Degrees of Freedom
+################################################################################
+
+student_results <- subset(multivariate_results, Family == "StudentT")
+primary_student <- subset(primary, Family == "StudentT")
+stopifnot(nrow(student_results) == 48L)
+
+cat("\nDegrees of freedom by marginal framework:\n")
+print(tapply(student_results$Nu, student_results$Framework, summary))
+cat("\nPrimary Student-t degrees of freedom:\n")
+print(summary(primary_student$Nu))
+cat("\nStandard deviation:", sd(primary_student$Nu), "\n")
+
+cat("\nFive smallest primary degrees-of-freedom estimates:\n")
+print(
+  head(
+    primary_student[order(primary_student$Nu), c("PH", "Nu", "BIC", "CriterionGap")],
+    5
+  ),
+  row.names = FALSE
+)
+
+cat("\nFive largest primary degrees-of-freedom estimates:\n")
+print(
+  head(
+    primary_student[
+      order(primary_student$Nu, decreasing = TRUE),
+      c("PH", "Nu", "BIC", "CriterionGap")
+    ],
+    5
+  ),
+  row.names = FALSE
+)
+
+nu_bic <- subset(student_results, Framework == "BIC", select = c(PH, Nu))
+nu_aic <- subset(student_results, Framework == "AIC", select = c(PH, Nu))
+nu_comparison <- merge(nu_bic, nu_aic, by = "PH", suffixes = c("_BIC", "_AIC"))
+stopifnot(nrow(nu_comparison) == 24L)
+
+nu_comparison$Difference <- nu_comparison$Nu_AIC - nu_comparison$Nu_BIC
+nu_comparison$AbsoluteDifference <- abs(nu_comparison$Difference)
+cat("\nAbsolute differences in estimated degrees of freedom:\n")
+print(summary(nu_comparison$AbsoluteDifference))
+write_review(nu_comparison, "37_MultivariateDegreesOfFreedomReview")
+
+################################################################################
+# 14.4 Student-t and Gaussian Log Likelihoods
+################################################################################
+
+primary_elliptical <- subset(elliptical_comparison, Framework == "BIC")
+stopifnot(nrow(primary_elliptical) == 24L)
+
+cat("\nStudent-t likelihood improvement over Gaussian:\n")
+print(summary(primary_elliptical$StudentTGain))
+cat("\nGaussian BIC minus Student-t BIC:\n")
+print(summary(primary_elliptical$DeltaBIC))
+cat("\nGaussian AIC minus Student-t AIC:\n")
+print(summary(primary_elliptical$DeltaAIC))
+
+# These intervals describe the size of the BIC difference.
+primary_elliptical$BICStrength <- cut(
+  primary_elliptical$DeltaBIC,
+  breaks = c(-Inf, 0, 2, 6, 10, Inf),
+  labels = c("Gaussian preferred or tied", "0 to 2", "2 to 6", "6 to 10", "Above 10"),
+  include.lowest = TRUE,
+  right = TRUE
+)
+
+cat("\nDescriptive strength of Student-t BIC improvement:\n")
+print(table(primary_elliptical$BICStrength))
+cat("\nHourly Gaussian versus Student-t comparisons:\n")
+print(
+  primary_elliptical[
+    c("PH", "StudentTDegreesOfFreedom", "StudentTGain", "DeltaAIC", "DeltaBIC")
+  ],
+  row.names = FALSE
+)
+write_review(primary_elliptical, "38_PrimaryEllipticalComparisonReview")
+
+################################################################################
+# 14.5 Conditioning of the Selected Matrices
+################################################################################
+
+primary_matrix_audit <- matrix_audit[
+  match(primary$ModelID, matrix_audit$ModelID), ,
+  drop = FALSE
+]
+stopifnot(
+  nrow(primary_matrix_audit) == 24L,
+  !anyNA(primary_matrix_audit$ModelID),
+  all(primary_matrix_audit$Valid)
+)
+
+cat("\nPrimary minimum eigenvalues:\n")
+print(summary(primary_matrix_audit$MinimumEigenvalue))
+cat("\nPrimary condition numbers:\n")
+print(summary(primary_matrix_audit$ConditionNumber))
+cat("\nPrimary maximum absolute correlations:\n")
+print(summary(primary_matrix_audit$MaximumAbsoluteCorrelation))
+
+cat("\nFive highest primary condition numbers:\n")
+print(
+  head(
+    primary_matrix_audit[
+      order(primary_matrix_audit$ConditionNumber, decreasing = TRUE),
+    ],
+    5
+  ),
+  row.names = FALSE
+)
+write_review(primary_matrix_audit, "39_PrimaryMatrixConditioningReview")
+
+################################################################################
+# 14.6 Average Correlations and Kendall's Tau
+################################################################################
+
+average_R <- review_checkpoint$AverageCorrelationMatrix
+cat("\nAverage implied correlation matrix:\n")
+print(round(average_R, 4))
+
+ranked_dependence <- dependence_summary[
+  order(dependence_summary$KendallTau, decreasing = TRUE), ,
+  drop = FALSE
+]
+cat("\nAverage implied pairwise dependence:\n")
+print(
+  ranked_dependence[
+    c(
+      "Pair",
+      "Rho",
+      "KendallTau",
+      "EmpiricalTau",
+      "LambdaLL",
+      "LambdaUU",
+      "LambdaLU",
+      "LambdaUL"
+    )
+  ],
+  digits = 5,
+  row.names = FALSE
+)
+
+primary_pairwise$AbsoluteTauError <- abs(
+  primary_pairwise$KendallTau - primary_pairwise$EmpiricalTau
+)
+cat("\nAbsolute Kendall's tau discrepancies:\n")
+print(summary(primary_pairwise$AbsoluteTauError))
+cat(
+  "\nMean absolute Kendall's tau discrepancy:",
+  mean(primary_pairwise$AbsoluteTauError),
+  "\n"
+)
+
+tau_review <- aggregate(AbsoluteTauError ~ Pair, data = primary_pairwise, FUN = mean)
+write_review(ranked_dependence, "40_RankedMultivariateDependence")
+write_review(tau_review, "41_MultivariateKendallTauReview")
+
+################################################################################
+# 14.7 Limiting Tail Dependence
+################################################################################
+
+same_tail_symmetry_error <- max(
+  abs(primary_pairwise$LambdaLL - primary_pairwise$LambdaUU)
+)
+opposite_tail_symmetry_error <- max(
+  abs(primary_pairwise$LambdaLU - primary_pairwise$LambdaUL)
+)
+stopifnot(same_tail_symmetry_error <= 1e-10, opposite_tail_symmetry_error <= 1e-10)
+
+tail_dependence_review <- dependence_summary[
+  order(dependence_summary$LambdaLL, decreasing = TRUE), ,
+  drop = FALSE
+]
+cat("\nAverage asymptotic tail dependence:\n")
+print(
+  tail_dependence_review[
+    c("Pair", "KendallTau", "LambdaLL", "LambdaUU", "LambdaLU", "LambdaUL")
+  ],
+  digits = 5,
+  row.names = FALSE
+)
+
+germany_tail_review <- aggregate(
+  cbind(Rho, KendallTau, LambdaLL, LambdaUU, LambdaLU, LambdaUL) ~ Zone + Pair,
+  data = primary_extracted,
+  FUN = mean
+)
+cat("\nGermany-centred multivariate tail dependence:\n")
+print(germany_tail_review, digits = 5, row.names = FALSE)
+write_review(tail_dependence_review, "42_MultivariateTailDependenceReview")
+write_review(germany_tail_review, "43_GermanyCentredMultivariateTailDependence")
+
+################################################################################
+# 14.8 Finite-Threshold Joint Probabilities
+################################################################################
+
+stopifnot(nrow(finite_tail_results) == 2880L)
+finite_tail_results$AbsoluteProbabilityError <- abs(
+  finite_tail_results$ProbabilityError
+)
+
+finite_tail_calibration <- aggregate(
+  cbind(
+    EmpiricalProbability,
+    ModelProbability,
+    ProbabilityError,
+    AbsoluteProbabilityError,
+    ModelRelativeToIndependence
+  ) ~ Threshold + Tail,
+  data = finite_tail_results,
+  FUN = mean
+)
+cat("\nFinite-tail probability calibration:\n")
+print(finite_tail_calibration, digits = 6, row.names = FALSE)
+
+germany_finite_tail <- subset(finite_tail_results, Zone_A == "DE" | Zone_B == "DE")
+stopifnot(nrow(germany_finite_tail) == 960L)
+
+# Put the local market first. When DE was first, interchange LU and UL.
+reverse_orientation <- germany_finite_tail$Zone_A == "DE"
+germany_finite_tail$LocalZone <- ifelse(
+  reverse_orientation,
+  germany_finite_tail$Zone_B,
+  germany_finite_tail$Zone_A
+)
+germany_finite_tail$Tail <- as.character(germany_finite_tail$Tail)
+reverse_LU <- reverse_orientation & germany_finite_tail$Tail == "LU"
+reverse_UL <- reverse_orientation & germany_finite_tail$Tail == "UL"
+germany_finite_tail$Tail[reverse_LU] <- "UL"
+germany_finite_tail$Tail[reverse_UL] <- "LU"
+germany_finite_tail$PairIDStandard <- paste0(germany_finite_tail$LocalZone, "-DE")
+
+germany_finite_review <- aggregate(
+  cbind(
+    EmpiricalProbability,
+    ModelProbability,
+    ProbabilityError,
+    AbsoluteProbabilityError,
+    ModelRelativeToIndependence
+  ) ~ PairIDStandard + Threshold + Tail,
+  data = germany_finite_tail,
+  FUN = mean
+)
+
+cat("\nGermany-centred finite-tail probabilities at 5%:\n")
+print(subset(germany_finite_review, Threshold == 0.05), digits = 5, row.names = FALSE)
+write_review(finite_tail_calibration, "44_MultivariateFiniteTailCalibration")
+write_review(germany_finite_review, "45_GermanyCentredFiniteTailReview")
+
+################################################################################
+# 14.9 Matched Bivariate Log Likelihoods
+################################################################################
+
+# Compare each extracted local-DE pair with the same family in Script 05.
+stopifnot(nrow(matched_elliptical) == 720L)
+matched_review <- subset(matched_elliptical, Framework == "BIC")
+cat("\nMatched likelihood differences by family code:\n")
+print(
+  tapply(
+    matched_review$BivariateMinusMultivariate,
+    matched_review$FamilyCode,
+    summary
+  )
+)
+
+matched_likelihood_summary <- aggregate(
+  BivariateMinusMultivariate ~ Framework + FamilyCode,
+  data = matched_elliptical,
+  FUN = mean
+)
+cat("\nAverage matched likelihood differences:\n")
+print(matched_likelihood_summary, digits = 6, row.names = FALSE)
+
+matched_student <- subset(matched_review, FamilyCode == 2L)
+stopifnot(nrow(matched_student) == 120L)
+matched_student$NuDifference <- matched_student$Nu - matched_student$Par2
+matched_student$AbsoluteNuDifference <- abs(matched_student$NuDifference)
+matched_student$AbsoluteRhoDifference <- abs(
+  matched_student$Rho - matched_student$Par
+)
+
+cat("\nMultivariate versus bivariate Student-t df differences:\n")
+print(summary(matched_student$AbsoluteNuDifference))
+cat("\nMultivariate versus bivariate Student-t correlation differences:\n")
+print(summary(matched_student$AbsoluteRhoDifference))
+
+cat("\nLargest matched Student-t likelihood differences:\n")
+print(
+  head(
+    matched_student[
+      order(matched_student$BivariateMinusMultivariate, decreasing = TRUE),
+      c("PairID", "PH", "Rho", "Par", "Nu", "Par2", "BivariateMinusMultivariate")
+    ],
+    10
+  ),
+  row.names = FALSE
+)
+write_review(matched_likelihood_summary, "46_MatchedEllipticalLikelihoodReview")
+write_review(matched_student, "47_MatchedStudentTParameterReview")
+
+################################################################################
+# 14.10 Comparison with the Selected Bivariate Copulas
+################################################################################
+
+# BIC penalises the number of parameters. The selected model can have
+# a lower likelihood than a more complex alternative.
+primary_final_comparison <- subset(final_comparison, Framework == "BIC")
+stopifnot(nrow(primary_final_comparison) == 120L)
+
+cat("\nFinal bivariate likelihood gains:\n")
+print(summary(primary_final_comparison$BivariateLikelihoodGain))
+cat("\nNumber of pair-hours with higher bivariate likelihood:\n")
+print(sum(primary_final_comparison$BivariateLikelihoodGain > 1e-5))
+cat("\nNumber of pair-hours with higher extracted likelihood:\n")
+print(sum(primary_final_comparison$BivariateLikelihoodGain < -1e-5))
+
+cat("\nBivariate likelihood gains by selected model type:\n")
+print(
+  tapply(
+    primary_final_comparison$BivariateLikelihoodGain,
+    primary_final_comparison$Type,
+    summary
+  )
+)
+
+final_pair_review <- aggregate(
+  cbind(
+    BivariateLogLik,
+    LogLik,
+    BivariateLikelihoodGain,
+    MeanLogScoreDifference
+  ) ~ Pair,
+  data = primary_final_comparison,
+  FUN = mean
+)
+cat("\nAverage bivariate likelihood gains by market pair:\n")
+print(final_pair_review, digits = 6, row.names = FALSE)
+write_review(final_pair_review, "48_FinalBivariateMultivariatePairReview")
+
+################################################################################
+# 14.11 Sensitivity to the Choice of Margins
+################################################################################
+
+cat("\nMean absolute correlation matrix differences:\n")
+print(
+  tapply(
+    matrix_sensitivity$MeanAbsoluteCorrelationDifference,
+    matrix_sensitivity$Family,
+    summary
+  )
+)
+cat("\nMaximum absolute correlation matrix differences:\n")
+print(
+  tapply(
+    matrix_sensitivity$MaximumAbsoluteCorrelationDifference,
+    matrix_sensitivity$Family,
+    summary
+  )
+)
+cat("\nFrobenius matrix distances:\n")
+print(
+  tapply(matrix_sensitivity$FrobeniusDistance, matrix_sensitivity$Family, summary)
+)
+
+matrix_sensitivity_review <- aggregate(
+  cbind(
+    MeanAbsoluteCorrelationDifference,
+    MaximumAbsoluteCorrelationDifference,
+    FrobeniusDistance
+  ) ~ Family,
+  data = matrix_sensitivity,
+  FUN = mean
+)
+cat("\nAverage correlation matrix sensitivity:\n")
+print(matrix_sensitivity_review, digits = 6, row.names = FALSE)
+write_review(matrix_sensitivity_review, "49_MultivariateMarginalMatrixReview")
+
+################################################################################
+# 14.12 BIC Gaps and Weights
+################################################################################
+
+# The weights measure relative support within the three candidate families.
+cat("\nPrimary BIC selection gaps:\n")
+print(summary(primary$CriterionGap))
+cat("\nPrimary BIC criterion weights:\n")
+print(summary(primary$CriterionWeight))
+cat("\nPrimary BIC gaps below 2:", sum(primary$CriterionGap < 2), "\n")
+cat("Primary BIC gaps below 6:", sum(primary$CriterionGap < 6), "\n")
+cat("Primary BIC gaps above 10:", sum(primary$CriterionGap > 10), "\n")
+
+selection_uncertainty <- primary[
+  c("PH", "Family", "Nu", "BIC", "CriterionGap", "CriterionWeight")
+]
+write_review(selection_uncertainty, "50_MultivariateSelectionUncertainty")
+
+################################################################################
+# 14.13 Final Checks and Summary
+################################################################################
+
+review_md5_after <- unname(tools::md5sum(review_checkpoint_path))
+stopifnot(
+  identical(review_md5_before, review_md5_after),
+  nrow(multivariate_results) == 144L,
+  all(multivariate_results$Valid),
+  nrow(primary) == 24L,
+  nrow(primary_pairwise) == 360L,
+  nrow(primary_extracted) == 120L,
+  nrow(finite_tail_results) == 2880L
+)
+
+supplementary_summary07 <- data.frame(
+  ValidCandidates = sum(multivariate_results$Valid),
+  PrimaryStudentT = sum(primary$Family == "StudentT"),
+  PrimaryGaussian = sum(primary$Family == "Gaussian"),
+  PrimaryIndependence = sum(primary$Family == "Independence"),
+  MeanPrimaryNu = mean(primary_student$Nu),
+  MedianPrimaryNu = median(primary_student$Nu),
+  MinimumPrimaryNu = min(primary_student$Nu),
+  MaximumPrimaryNu = max(primary_student$Nu),
+  MeanStudentTBICImprovement = mean(primary_elliptical$DeltaBIC),
+  MinimumStudentTBICImprovement = min(primary_elliptical$DeltaBIC),
+  MaximumStudentTBICImprovement = max(primary_elliptical$DeltaBIC),
+  StudentTBICImprovementAbove10 = sum(primary_elliptical$DeltaBIC > 10),
+  MinimumPrimaryEigenvalue = min(primary_matrix_audit$MinimumEigenvalue),
+  MaximumPrimaryConditionNumber = max(primary_matrix_audit$ConditionNumber),
+  MeanAbsoluteTauError = mean(primary_pairwise$AbsoluteTauError),
+  MeanPrimarySameTailDependence = mean(primary_pairwise$LambdaLL),
+  MeanPrimaryOppositeTailDependence = mean(primary_pairwise$LambdaLU),
+  MeanMatchedStudentTLikelihoodGain =
+    mean(matched_student$BivariateMinusMultivariate),
+  MeanFinalBivariateLikelihoodGain =
+    mean(primary_final_comparison$BivariateLikelihoodGain),
+  MeanAbsoluteNuDifferenceAcrossMarginals = mean(nu_comparison$AbsoluteDifference),
+  SameMarginalFamily = sum(marginal_sensitivity$SameFamily),
+  SameCriterionFamily = sum(criterion_sensitivity$SameFamily),
+  PrimaryBICGapBelow2 = sum(primary$CriterionGap < 2),
+  PrimaryBICGapAbove10 = sum(primary$CriterionGap > 10),
+  MeanPrimaryCriterionWeight = mean(primary$CriterionWeight),
+  BivariateDominanceFlags = nrow(review_checkpoint$BivariateDominanceFlags),
+  AdditionalEstimations = 0L,
+  EstimationCheckpointChanged = FALSE,
+  RuntimeSeconds = as.numeric(difftime(Sys.time(), review_started, units = "secs"))
+)
+
+write_review(supplementary_summary07, "51_SupplementaryMultivariateSummary")
+
+print(supplementary_summary07, digits = 6, row.names = FALSE)
+
+cat("\nScript 07 complete. The saved estimates are ready for Script 08.\n")
